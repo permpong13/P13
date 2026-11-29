@@ -1,18 +1,15 @@
 title: "Door\nCal"
 
 tooltip: |
-  Calculate and update door elevation parameters for Revit 2026.
-  The command also loads "Door_Tag_By_P13.rfa" when needed and sets one
-  of its door tag types as the project default.
+  [EN] Calculate and write 'Base_Level', 'Bottom of Door', and 'Top of Door' from host Level elevation, Sill/Threshold height, and Door height.
+  - 100% Model Group Safe: Never forces or prompts 'Ungroup'.
+  - Supports standard Doors and Curtain Wall Door panels (3D BoundingBox fallback).
+  - Click: Open Pro Preview Dashboard | Shift+Click: Instant 1-click update.
 
-  Calculations:
-  - Top of Door = Base Elevation + Sill Height + Door Height
-  - Bottom of Door = Base Elevation + Sill Height
-
-  Updated parameters:
-  1. Top of Door
-  2. Bottom of Door
-  3. Base_Level (created as a shared parameter when missing)
+  [TH] คำนวณและบันทึกค่าระดับ 'Base_Level', 'Bottom of Door' และ 'Top of Door' จากระดับชั้นอ้างอิง ธรณีประตู และความสูงบานประตู
+  - ปลอดภัยต่อ Model Group 100%: ไม่บังคับแตกกลุ่ม (Ungroup)
+  - รองรับทั้งประตูทั่วไปและประตูในแผง Curtain Wall
+  - คลิกปกติ: เปิดตารางตรวจสอบก่อนรัน | Shift+Click: อัปเดตด่วนในคลิกเดียว
 
 author: "Permpong Taweekul (P13)"
 description: "Calculate door elevations, update door parameters, and configure the P13 door tag as the project default."

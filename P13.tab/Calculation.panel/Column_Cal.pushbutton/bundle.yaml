@@ -1,19 +1,15 @@
 title: "Columns\nCal"
 
 tooltip: |
-  🇬🇧 [EN] Calculate and set parameters for Structural Columns
-  based on the following values:
-    • Base Level
-    • Top Level
-    • Base Offset
-    • Top Offset
+  [EN] Calculate structural-column base level, top level, base offset, and top offset elevations and write 'Base_Level', 'Level_Bottom_of_Column', and 'Level_Top_of_Column'.
+  - Supports vertical & slanted Structural Columns (plus optional Architectural Columns).
+  - 100% Model Group Safe: Never prompts or forces 'Ungroup'.
+  - Click: Open Pro Preview Dashboard | Shift+Click: Instant 1-click update.
 
-  🇹🇭 [TH] คำนวณและตั้งค่า Parameter สำหรับเสาโครงสร้าง (Structural Columns)
-  โดยอ้างอิงค่าดังต่อไปนี้:
-    • Base Level
-    • Top Level
-    • Base Offset
-    • Top Offset
+  [TH] คำนวณค่าระดับหัวเสาและตีนเสาจาก Base Level, Top Level, Base Offset และ Top Offset แล้วบันทึกลงพารามิเตอร์ 'Base_Level', 'Level_Bottom_of_Column' และ 'Level_Top_of_Column'
+  - รองรับทั้งเสาตั้งฉาก เสาเอียง (Slanted Column) และเสาสถาปัตย์ (ตัวเลือกเสริม)
+  - ปลอดภัยต่อ Model Group 100%: ไม่บังคับแตกกลุ่ม (Ungroup)
+  - คลิกปกติ: เปิดตารางพรีวิวตรวจสอบก่อนรัน | Shift+Click: อัปเดตด่วนในคลิกเดียว
 
 author: "เพิ่มพงษ์ ทวีกุล (P13)"
 description: "Compute and set structural column level parameters including base, top, and offsets. / คำนวณและตั้งค่าพารามิเตอร์ของเสาโครงสร้าง (Base, Top, Offsets)"

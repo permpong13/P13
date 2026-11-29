@@ -1,594 +1,173 @@
 # -*- coding: utf-8 -*-
-"""Update Door Parameters: Top of Door & Bottom of Door for Revit 2026"""
+# pylint: disable=import-error,invalid-name,broad-except
+"""P13 Door Top Cal — Pro Edition (Exact Legacy Shared Parameters & Tag Sync)."""
+from __future__ import print_function
 
-__title__ = "Door Top\nCal"
+__title__ = "Door\nCal"
+__author__ = "Permpong Taweekul (P13)"
+__doc__ = "Update Door Parameters: Base_Level, Bottom of Door & Top of Door."
 
 import os
-import tempfile
-from pyrevit import revit, DB, script, forms
+from pyrevit import DB
+import p13_calc_pro as core
 
-doc = revit.doc
-app = doc.Application
-output = script.get_output()
+# ชื่อพารามิเตอร์ดั้งเดิม 100% จาก Doors_Cal.py
+DEFAULT_PARAMS = {
+    "base": "Base_Level",
+    "bottom": "Bottom of Door",
+    "top": "Top of Door",
+}
 
-DOOR_TAG_FILE_NAME = "Door_Tag_By_P13.rfa"
-DOOR_TAG_CONFIG_NAME = "DoorsCal"
-DOOR_TAG_CONFIG_KEY = "door_tag_family_path"
-
-
-def tag_element_id_value(element_id):
-    """Return a stable ElementId value for Revit 2026 and older builds."""
-    try:
-        return element_id.Value
-    except AttributeError:
-        return element_id.IntegerValue
-
-
-def normalize_tag_name(value):
-    """Normalize family names so spaces and underscores do not affect matching."""
-    if not value:
-        return ""
-    return "".join(character for character in str(value).lower()
-                   if character.isalnum())
+# ไฟล์ Tag และ Config Key ดั้งเดิมจาก Doors_Cal.py
+DOOR_TAG_CFG = {
+    "bic": DB.BuiltInCategory.OST_DoorTags,
+    "file_name": "Door_Tag_By_P13.rfa",
+    "family_name": "Door_Tag_By_P13",
+    "preferred_type": None,
+    "config_name": "DoorsCal",
+    "config_key": "door_tag_family_path",
+    "optional": False,
+}
 
 
-def get_tag_element_name(element, fallback):
-    """Read an element or type name safely through IronPython wrappers."""
-    try:
-        name = getattr(element, "Name", None)
-        if name:
-            return str(name)
-    except Exception:
-        pass
+def _resolve_door_sill_and_height(doc, door, use_bbox_fallback):
+    # 1. Sill Height (Instance -> Type Default Sill Height -> Type Sill Height)
+    sill_p = door.get_Parameter(DB.BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM)
+    if not sill_p or not sill_p.HasValue:
+        sill_p = door.LookupParameter("Sill Height")
 
-    try:
-        name = DB.Element.Name.GetValue(element)
-        if name:
-            return str(name)
-    except Exception:
-        pass
+    dtype = doc.GetElement(door.GetTypeId())
+    if (not sill_p or not sill_p.HasValue) and dtype is not None:
+        sill_p = dtype.LookupParameter("Default Sill Height") or dtype.LookupParameter("Sill Height")
 
-    try:
-        name_parameter = element.get_Parameter(
-            DB.BuiltInParameter.SYMBOL_NAME_PARAM
+    sill_ft = sill_p.AsDouble() if (sill_p and sill_p.HasValue) else 0.0
+
+    # 2. Door Height (Instance -> Type -> Rough Height -> Length Candidate Scan)
+    ht_p = door.get_Parameter(DB.BuiltInParameter.FAMILY_HEIGHT_PARAM)
+    if not ht_p or not ht_p.HasValue:
+        ht_p = door.LookupParameter("Height")
+
+    if (not ht_p or not ht_p.HasValue) and dtype is not None:
+        ht_p = (
+            dtype.get_Parameter(DB.BuiltInParameter.FAMILY_HEIGHT_PARAM)
+            or dtype.LookupParameter("Height")
+            or dtype.get_Parameter(DB.BuiltInParameter.FAMILY_ROUGH_HEIGHT_PARAM)
+            or dtype.LookupParameter("Rough Height")
         )
-        if name_parameter and name_parameter.HasValue:
-            name = name_parameter.AsString()
-            if name:
-                return str(name)
-    except Exception:
-        pass
+        if not ht_p or not ht_p.HasValue:
+            for p in dtype.Parameters:
+                if p.StorageType == DB.StorageType.Double and p.HasValue and p.AsDouble() > 0.1:
+                    nm = core.to_text(p.Definition.Name).lower()
+                    if ("height" in nm or nm in ("h", "ht")) and "sill" not in nm:
+                        ht_p = p
+                        break
 
-    return fallback
+    if ht_p and ht_p.HasValue and ht_p.AsDouble() > 1e-4:
+        return sill_ft, ht_p.AsDouble(), u"Param"
 
+    # 3. Curtain Wall Door Panel 3D BoundingBox Fallback
+    if use_bbox_fallback:
+        bb = door.get_BoundingBox(None)
+        if bb is not None and (bb.Max.Z - bb.Min.Z) > 0.1:
+            return None, (bb.Max.Z - bb.Min.Z), u"3D BBox"
 
-def is_p13_door_tag_family(family):
-    """Identify the bundled family while tolerating internal name variations."""
-    if not family:
-        return False
-
-    try:
-        category = family.FamilyCategory
-        category_id = DB.ElementId(DB.BuiltInCategory.OST_DoorTags)
-        if (not category or
-                tag_element_id_value(category.Id) !=
-                tag_element_id_value(category_id)):
-            return False
-    except Exception:
-        return False
-
-    family_name = normalize_tag_name(get_tag_element_name(family, ""))
-    target_name = normalize_tag_name(os.path.splitext(DOOR_TAG_FILE_NAME)[0])
-    return (target_name in family_name or
-            ("door" in family_name and
-             "tag" in family_name and
-             "p13" in family_name))
+    return None, None, u"Missing Height Parameter"
 
 
-def find_p13_door_tag_family(document):
-    for family in DB.FilteredElementCollector(document).OfClass(DB.Family):
-        if is_p13_door_tag_family(family):
-            return family
-    return None
+def analyze_doors(doc, elements, datum_mode, base_fmt, use_bbox_fallback, param_map):
+    survey_off = core.get_survey_offset_ft(doc) if datum_mode == "SURVEY" else 0.0
+    records = []
 
-
-def find_door_tag_symbol(document, family):
-    """Return a valid type from the supplied door tag family."""
-    if not family:
-        return None
-
-    category_id = DB.ElementId(DB.BuiltInCategory.OST_DoorTags)
-    for symbol_id in family.GetFamilySymbolIds():
-        symbol = document.GetElement(symbol_id)
-        try:
-            if (symbol and symbol.Category and
-                    tag_element_id_value(symbol.Category.Id) ==
-                    tag_element_id_value(category_id)):
-                return symbol
-        except Exception:
+    for door in elements:
+        if isinstance(door, DB.FamilyInstance) and door.SuperComponent is not None:
             continue
-    return None
+        if core.is_demolished(door):
+            continue
 
+        did = core.eid_val(door.Id)
+        label = core.get_family_and_type_label(doc, door)
+        in_grp = core.is_element_in_group(door)
+        lock_owner = core.get_worksharing_lock_owner(doc, door.Id)
 
-def get_door_tag_file_path():
-    """Resolve the bundled RFA and remember a user-selected fallback path."""
-    bundled_path = os.path.join(os.path.dirname(__file__), DOOR_TAG_FILE_NAME)
-    if os.path.isfile(bundled_path):
-        return bundled_path
+        lp = door.get_Parameter(DB.BuiltInParameter.FAMILY_LEVEL_PARAM)
+        lvl_id = lp.AsElementId() if lp else door.LevelId
+        lvl = doc.GetElement(lvl_id) if (lvl_id and lvl_id != DB.ElementId.InvalidElementId) else None
+        if lvl is None and isinstance(door, DB.FamilyInstance) and door.Host is not None:
+            if door.Host.LevelId != DB.ElementId.InvalidElementId:
+                lvl = doc.GetElement(door.Host.LevelId)
 
-    config = script.get_config(DOOR_TAG_CONFIG_NAME)
-    saved_path = config.get_option(DOOR_TAG_CONFIG_KEY, "")
-    if saved_path and os.path.isfile(saved_path):
-        return saved_path
+        if not isinstance(lvl, DB.Level):
+            records.append({
+                "el": door, "id": did, "label": label, "level_name": u"-",
+                "bottom_ft": 0.0, "top_ft": 0.0, "in_group": in_grp,
+                "lock_owner": lock_owner, "valid": False, "needs_update": False,
+                "writes": [], "status": u"Missing Host Level",
+            })
+            continue
 
-    selected_path = forms.pick_file(
-        file_ext="rfa",
-        title="Select {}".format(DOOR_TAG_FILE_NAME)
-    )
-    if not selected_path:
-        return None
+        lvl_name = core.get_element_name(lvl, u"Level")
+        sill_ft, ht_ft, src = _resolve_door_sill_and_height(doc, door, use_bbox_fallback)
+        if ht_ft is None:
+            records.append({
+                "el": door, "id": did, "label": label, "level_name": lvl_name,
+                "bottom_ft": 0.0, "top_ft": 0.0, "in_group": in_grp,
+                "lock_owner": lock_owner, "valid": False, "needs_update": False,
+                "writes": [], "status": src,
+            })
+            continue
 
-    config.set_option(DOOR_TAG_CONFIG_KEY, selected_path)
-    script.save_config()
-    return selected_path
+        base_int_ft = float(lvl.Elevation)
+        if src == u"3D BBox":
+            bb = door.get_BoundingBox(None)
+            bot_int_ft = float(bb.Min.Z)
+            top_int_ft = float(bb.Max.Z)
+        else:
+            bot_int_ft = base_int_ft + float(sill_ft)
+            top_int_ft = bot_int_ft + float(ht_ft)
 
+        base_dat_ft = core.apply_datum_offset(base_int_ft, lvl, datum_mode, survey_off)
+        bot_dat_ft = core.apply_datum_offset(bot_int_ft, lvl, datum_mode, survey_off)
+        top_dat_ft = core.apply_datum_offset(top_int_ft, lvl, datum_mode, survey_off)
+        base_txt = core.format_base_text(lvl_name, base_dat_ft, base_fmt)
 
-def ensure_p13_door_tag_default(document):
-    """Load the P13 door tag and set one of its types as project default."""
-    family = find_p13_door_tag_family(document)
-
-    if not family:
-        family_path = get_door_tag_file_path()
-        if not family_path:
-            return "missing_file", None
-
-        existing_family_ids = set(
-            tag_element_id_value(item.Id)
-            for item in DB.FilteredElementCollector(document).OfClass(DB.Family)
+        writes = core.build_writes_for_element(
+            door, param_map, base_dat_ft, base_txt, bot_dat_ft, top_dat_ft
         )
 
-        load_transaction = DB.Transaction(
-            document, "Load P13 Door Tag Family"
+        all_ok = bool(writes) and all(
+            core.is_param_value_current(door.LookupParameter(w["name"]), w["val_ft"], w.get("text"))
+            for w in writes
         )
-        load_transaction.Start()
-        try:
-            document.LoadFamily(family_path)
-            load_transaction.Commit()
-        except Exception as error:
-            if load_transaction.HasStarted() and not load_transaction.HasEnded():
-                load_transaction.RollBack()
-            return "load_failed: {}".format(error), None
 
-        family = find_p13_door_tag_family(document)
-        if not family:
-            category_id = DB.ElementId(DB.BuiltInCategory.OST_DoorTags)
-            for candidate in DB.FilteredElementCollector(document).OfClass(DB.Family):
-                try:
-                    is_new = (
-                        tag_element_id_value(candidate.Id) not in existing_family_ids
-                    )
-                    is_door_tag = (
-                        candidate.FamilyCategory and
-                        tag_element_id_value(candidate.FamilyCategory.Id) ==
-                        tag_element_id_value(category_id)
-                    )
-                    if is_new and is_door_tag:
-                        family = candidate
-                        break
-                except Exception:
-                    continue
+        if lock_owner:
+            st_txt = u"LOCKED by {}".format(lock_owner)
+        elif in_grp:
+            st_txt = u"GROUPED (Base_Level Safe / Length Protected)"
+        elif all_ok:
+            st_txt = u"Up-to-Date ({})".format(src)
+        else:
+            st_txt = u"Ready to Update ({})".format(src)
 
-    if not family:
-        return "family_not_found_after_load", None
+        records.append({
+            "el": door, "id": did, "label": label, "level_name": lvl_name,
+            "bottom_ft": bot_dat_ft, "top_ft": top_dat_ft, "in_group": in_grp,
+            "lock_owner": lock_owner, "valid": True,
+            "needs_update": (not all_ok) and (not lock_owner) and (not in_grp),
+            "writes": writes, "status": st_txt,
+        })
 
-    symbol = find_door_tag_symbol(document, family)
-    if not symbol:
-        return "type_not_found", None
+    return records
 
-    category_id = DB.ElementId(DB.BuiltInCategory.OST_DoorTags)
-    try:
-        current_default_id = document.GetDefaultFamilyTypeId(category_id)
-        if (tag_element_id_value(current_default_id) ==
-                tag_element_id_value(symbol.Id)):
-            return "already_default", symbol
-    except Exception as error:
-        return "default_check_failed: {}".format(error), symbol
 
-    default_transaction = DB.Transaction(
-        document, "Set P13 Door Tag as Project Default"
+if __name__ == "__main__":
+    core.run_calculator_workflow(
+        tool_key="DoorsCal",
+        tool_title="Door Top Cal",
+        tool_subtitle="Updates Base_Level, Bottom of Door & Top of Door (100% Model Group Safe)",
+        target_bics=[DB.BuiltInCategory.OST_Doors],
+        default_params=DEFAULT_PARAMS,
+        analyzer_fn=analyze_doors,
+        extra_opt_label=u"Curtain Wall Door 3D BoundingBox Fallback",
+        script_dir=os.path.dirname(__file__),
+        tag_cfg=DOOR_TAG_CFG,
     )
-    default_transaction.Start()
-    try:
-        document.SetDefaultFamilyTypeId(category_id, symbol.Id)
-        default_transaction.Commit()
-        return "set_default", symbol
-    except Exception as error:
-        if default_transaction.HasStarted() and not default_transaction.HasEnded():
-            default_transaction.RollBack()
-        return "default_set_failed: {}".format(error), symbol
-
-
-door_tag_status, door_tag_symbol = ensure_p13_door_tag_default(doc)
-if door_tag_status == "set_default":
-    output.print_md(
-        "- Loaded **{}** and set type **{}** as the project door tag default.".format(
-            DOOR_TAG_FILE_NAME,
-            get_tag_element_name(door_tag_symbol, "Unnamed Door Tag")
-        )
-    )
-elif door_tag_status == "already_default":
-    output.print_md(
-        "- **{}** is already the project door tag default.".format(
-            get_tag_element_name(door_tag_symbol, "P13 Door Tag")
-        )
-    )
-else:
-    output.print_md(
-        "- **Door tag setup warning:** {}. Door calculation will continue.".format(
-            door_tag_status
-        )
-    )
-
-output.print_md("# **อัปเดตพารามิเตอร์ประตู (Fixed Version)**")
-
-# =====================================================
-# ฟังก์ชันตรวจสอบและสร้าง Shared Parameter อัตโนมัติ
-# =====================================================
-def setup_parameter(doc, app, param_name, param_type, all_cat_names):
-    existing_def = None
-    existing_binding = None
-
-    iterator = doc.ParameterBindings.ForwardIterator()
-    while iterator.MoveNext():
-        if iterator.Key.Name == param_name:
-            existing_def = iterator.Key
-            existing_binding = iterator.Current
-            break
-
-    # ถ้ามี Parameter อยู่แล้ว เช็คและอัปเดต Categories ให้ครอบคลุม
-    if existing_def and existing_binding:
-        cat_set = existing_binding.Categories
-        needs_update = False
-        for c in all_cat_names:
-            try:
-                b_cat = getattr(DB.BuiltInCategory, c)
-                cat = doc.Settings.Categories.get_Item(b_cat)
-                if cat and cat.AllowsBoundParameters and not cat_set.Contains(cat):
-                    cat_set.Insert(cat)
-                    needs_update = True
-            except: pass
-
-        if needs_update:
-            t_rebind = DB.Transaction(doc, "Update {} Categories".format(param_name))
-            t_rebind.Start()
-            try:
-                new_binding = app.Create.NewInstanceBinding(cat_set)
-                doc.ParameterBindings.ReInsert(existing_def, new_binding)
-                t_rebind.Commit()
-                return "updated"
-            except:
-                t_rebind.RollBack()
-                return "exists"
-        return "exists"
-
-    # หากไม่มี ให้สร้าง Shared Parameter ขึ้นมาใหม่
-    sp_file = app.OpenSharedParameterFile()
-    original_sp = app.SharedParametersFilename
-
-    if not sp_file:
-        temp_dir = tempfile.gettempdir()
-        temp_sp_path = os.path.join(temp_dir, "Auto_SharedParams_Revit.txt")
-        if not os.path.exists(temp_sp_path):
-            with open(temp_sp_path, "w") as f: f.write("")
-        try:
-            app.SharedParametersFilename = temp_sp_path
-            sp_file = app.OpenSharedParameterFile()
-        except: pass
-
-    if not sp_file: return "sp_error"
-
-    target_def = None
-    for group in sp_file.Groups:
-        for definition in group.Definitions:
-            if definition.Name == param_name:
-                target_def = definition
-                break
-        if target_def: break
-
-    if not target_def:
-        group_name = "Data"
-        group = sp_file.Groups.get_Item(group_name)
-        if not group: group = sp_file.Groups.Create(group_name)
-        try:
-            if param_type == "Text":
-                opt = DB.ExternalDefinitionCreationOptions(param_name, DB.SpecTypeId.String.Text)
-            else:
-                opt = DB.ExternalDefinitionCreationOptions(param_name, DB.SpecTypeId.Length)
-            target_def = group.Definitions.Create(opt)
-        except AttributeError:
-            if param_type == "Text":
-                opt = DB.ExternalDefinitionCreationOptions(param_name, DB.ParameterType.Text)
-            else:
-                opt = DB.ExternalDefinitionCreationOptions(param_name, DB.ParameterType.Length)
-            target_def = group.Definitions.Create(opt)
-
-    if original_sp and app.SharedParametersFilename != original_sp:
-        try: app.SharedParametersFilename = original_sp
-        except: pass
-
-    if not target_def: return "def_not_found"
-
-    cat_set = app.Create.NewCategorySet()
-    for c in all_cat_names:
-        try:
-            b_cat = getattr(DB.BuiltInCategory, c)
-            cat = doc.Settings.Categories.get_Item(b_cat)
-            if cat and cat.AllowsBoundParameters:
-                cat_set.Insert(cat)
-        except: pass
-
-    if cat_set.IsEmpty: return "no_categories"
-
-    binding = app.Create.NewInstanceBinding(cat_set)
-    t_param = DB.Transaction(doc, "Setup Parameter: {}".format(param_name))
-    t_param.Start()
-    try:
-        try: doc.ParameterBindings.Insert(target_def, binding, DB.GroupTypeId.Data)
-        except AttributeError: doc.ParameterBindings.Insert(target_def, binding, DB.BuiltInParameterGroup.PG_DATA)
-        t_param.Commit()
-        return "created"
-    except:
-        t_param.RollBack()
-        return "bind_error"
-
-
-# =====================================================
-# ตรวจสอบและเตรียม Parameters
-# =====================================================
-output.print_md("### **ตรวจสอบและเตรียม Parameters (ประตู)**")
-cat_doors = ["OST_Doors"]
-
-status_base   = setup_parameter(doc, app, "Base_Level",        "Text",   cat_doors)
-status_bottom = setup_parameter(doc, app, "Bottom of Door", "Length", cat_doors)
-status_top    = setup_parameter(doc, app, "Top of Door",    "Length", cat_doors)
-
-if status_base == "created":   output.print_md("✅ **Base_Level** (Text) ถูกสร้างอัตโนมัติ")
-elif status_base in ["exists", "updated"]: output.print_md("✅ พบพารามิเตอร์ **Base_Level** พร้อมใช้งาน")
-
-if status_bottom == "created": output.print_md("✅ **Bottom of Door** ถูกสร้างอัตโนมัติ")
-elif status_bottom in ["exists", "updated"]: output.print_md("✅ พบพารามิเตอร์ **Bottom of Door** พร้อมใช้งาน")
-
-if status_top == "created":    output.print_md("✅ **Top of Door** ถูกสร้างอัตโนมัติ")
-elif status_top in ["exists", "updated"]: output.print_md("✅ พบพารามิเตอร์ **Top of Door** พร้อมใช้งาน")
-
-output.print_md("---")
-
-
-# =====================================================
-# ค้นหาองค์ประกอบหน้าต่าง
-# =====================================================
-doors = DB.FilteredElementCollector(doc)\
-          .OfCategory(DB.BuiltInCategory.OST_Doors)\
-            .WhereElementIsNotElementType()\
-            .ToElements()
-
-if not doors:
-    forms.alert("ไม่พบประตูในโมเดล", exitscript=True)
-
-output.print_md("### **ค้นพบประตูทั้งหมด: {} รายการ**".format(len(doors)))
-
-
-# =====================================================
-# เริ่ม Transaction เขียนค่าลงโมเดล
-# =====================================================
-t = DB.Transaction(doc, "Set Door Top & Bottom Parameters")
-t.Start()
-
-def get_element_id_value(element_id):
-    if hasattr(element_id, "Value"):
-        return element_id.Value
-    return element_id.IntegerValue
-
-
-def is_element_in_group(element):
-    try:
-        group_id = getattr(element, "GroupId", DB.ElementId.InvalidElementId)
-        return group_id and group_id != DB.ElementId.InvalidElementId
-    except Exception:
-        return False
-
-
-def allow_vary_between_groups(doc, parameter_names):
-    vary_status = dict((name, False) for name in parameter_names)
-    iterator = doc.ParameterBindings.ForwardIterator()
-    while iterator.MoveNext():
-        definition = iterator.Key
-        if definition.Name in vary_status and isinstance(definition, DB.InternalDefinition):
-            try:
-                if not definition.VariesAcrossGroups:
-                    definition.SetAllowVaryBetweenGroups(doc, True)
-                vary_status[definition.Name] = definition.VariesAcrossGroups
-            except Exception:
-                vary_status[definition.Name] = getattr(definition, "VariesAcrossGroups", False)
-    return vary_status
-
-
-group_vary_status = allow_vary_between_groups(
-    doc,
-    ["Base_Level", "Bottom of Door", "Top of Door"]
-)
-
-success_count = 0
-error_log = []
-skipped_group_count = 0
-total_elements = len(doors)
-is_cancelled = False
-
-# เริ่มใช้งาน Progress Bar
-with forms.ProgressBar(title='กำลังคำนวณพารามิเตอร์ประตู... ({value} จาก {max_value})', cancellable=True) as pb:
-    for index, door in enumerate(doors):
-        if pb.cancelled:
-            is_cancelled = True
-            break
-
-        try:
-            is_in_group = is_element_in_group(door)
-
-            # --- 1. ดึง Base Level Elevation ---
-            # ประตูใช้ FAMILY_LEVEL_PARAM (level ที่ติดตั้ง)
-            lvl_param = door.get_Parameter(DB.BuiltInParameter.FAMILY_LEVEL_PARAM)
-            if not lvl_param:
-                error_log.append("Door ID {}: ไม่พบ Level Parameter".format(door.Id.Value))
-                continue
-
-            lvl_id = lvl_param.AsElementId()
-            if lvl_id == DB.ElementId.InvalidElementId:
-                error_log.append("Door ID {}: Level ID ไม่ถูกต้อง".format(door.Id.Value))
-                continue
-
-            base_level_el = doc.GetElement(lvl_id)
-            base_elev = base_level_el.Elevation  # หน่วย Internal (feet)
-
-            # --- 2. ดึง Sill Height ---
-            # INSTANCE_SILL_HEIGHT_PARAM = ระยะจาก Level ถึงขอบล่างประตู (Instance)
-            sill_param = door.get_Parameter(DB.BuiltInParameter.INSTANCE_SILL_HEIGHT_PARAM)
-            if not sill_param or not sill_param.HasValue:
-                sill_param = door.LookupParameter("Sill Height")
-
-            # Fallback: ดึง Sill Height จาก Element Type
-            if not sill_param or not sill_param.HasValue:
-                door_type_for_sill = doc.GetElement(door.GetTypeId())
-                if door_type_for_sill:
-                    sill_param = door_type_for_sill.LookupParameter("Default Sill Height")
-                    if not sill_param or not sill_param.HasValue:
-                        sill_param = door_type_for_sill.LookupParameter("Sill Height")
-
-            sill_height = sill_param.AsDouble() if (sill_param and sill_param.HasValue) else 0.0
-
-            # --- 3. ดึง Door Height ---
-            # ดึง Door Height: Instance ก่อน → fallback ไป Type
-            height_param = door.get_Parameter(DB.BuiltInParameter.FAMILY_HEIGHT_PARAM)
-            if not height_param or not height_param.HasValue:
-                height_param = door.LookupParameter("Height")
-
-            # Fallback: ดึงจาก Element Type (Symbol) เมื่อ Height เป็น Type Parameter
-            if not height_param or not height_param.HasValue:
-                door_type = doc.GetElement(door.GetTypeId())
-                if door_type:
-                    height_param = door_type.get_Parameter(DB.BuiltInParameter.FAMILY_HEIGHT_PARAM)
-                    if not height_param or not height_param.HasValue:
-                        height_param = door_type.LookupParameter("Height")
-
-            # Fallback สุดท้าย: สแกนหา Length Parameter ที่มีคำว่า "height" / "ht" ใน Type
-            if not height_param or not height_param.HasValue:
-                door_type2 = doc.GetElement(door.GetTypeId())
-                candidates = []
-                if door_type2:
-                    for p in door_type2.Parameters:
-                        if p.StorageType == DB.StorageType.Double and p.HasValue:
-                            n = p.Definition.Name.lower()
-                            if "height" in n or n in ("ht", "h"):
-                                candidates.append(p)
-                # เลือกตัวที่ไม่ใช่ sill (เพื่อให้ได้ความสูงกรอบหน้าต่าง)
-                for cp in candidates:
-                    if "sill" not in cp.Definition.Name.lower():
-                        height_param = cp
-                        break
-                if not height_param and candidates:
-                    height_param = candidates[0]
-
-            if not height_param or not height_param.HasValue:
-                # วินิจฉัย: แสดง Length parameters ทั้งหมดที่มีใน Type เพื่อช่วย debug
-                door_type3 = doc.GetElement(door.GetTypeId())
-                diag_names = []
-                if door_type3:
-                    for p in door_type3.Parameters:
-                        if p.StorageType == DB.StorageType.Double and p.HasValue:
-                            diag_names.append("'{}' = {:.1f}".format(
-                                p.Definition.Name, p.AsDouble() * 304.8))
-                error_log.append(
-                    "Door ID {} [Type: {}]: ไม่พบ Height — Length params ที่มี: [{}]".format(
-                        door.Id.Value,
-                        get_tag_element_name(
-                            doc.GetElement(door.GetTypeId()), "Unknown Door Type"
-                        ) if doc.GetElement(door.GetTypeId()) else "Unknown Door Type",
-                        ", ".join(diag_names[:8]) if diag_names else "ไม่มี"
-                    )
-                )
-                continue
-
-            win_height = height_param.AsDouble()
-
-            # --- 4. คำนวณสูตร ---
-            # Bottom of Door = Base_Level + Sill Height
-            bottom_val = base_elev + sill_height
-            # Top of Door   = Base_Level + Sill Height + Height
-            top_val    = base_elev + sill_height + win_height
-
-            # --- 5. เขียนค่าลง Parameter ---
-
-            if is_in_group:
-                skipped_group_count += 1
-                error_log.append(
-                    "Door ID {}: skipped because it is inside a model group.".format(
-                        get_element_id_value(door.Id)
-                    )
-                )
-                continue
-
-            # (A) Base_Level (Text)
-            p_base = door.LookupParameter("Base_Level")
-            if p_base and not p_base.IsReadOnly:
-                if p_base.StorageType == DB.StorageType.String:
-                    elev_m = base_elev * 0.3048
-                    p_base.Set("{:.3f}".format(elev_m))
-                elif p_base.StorageType == DB.StorageType.Double:
-                    p_base.Set(base_elev)
-
-            # (B) Bottom of Door
-            p_bottom = door.LookupParameter("Bottom of Door")
-            if p_bottom and not p_bottom.IsReadOnly:
-                p_bottom.Set(bottom_val)
-
-            # (C) Top of Door (เป้าหมายหลัก)
-            p_top = door.LookupParameter("Top of Door")
-            if p_top and not p_top.IsReadOnly:
-                p_top.Set(top_val)
-                success_count += 1
-            elif not p_top:
-                error_log.append("Door ID {}: ไม่พบ Parameter 'Top of Door'".format(door.Id.Value))
-
-        except Exception as e:
-            error_log.append("Door ID {}: {}".format(door.Id.Value, str(e)))
-
-        pb.update_progress(index + 1, total_elements)
-
-t.Commit()
-
-
-# =====================================================
-# สรุปผลการดำเนินการ
-# =====================================================
-output.print_md("---")
-output.print_md("### **สรุปการดำเนินการ**")
-
-if is_cancelled:
-    output.print_md("🛑 **ผู้ใช้กดยกเลิกการทำงานกลางคัน! (บันทึกเฉพาะส่วนที่ทำเสร็จแล้ว)**")
-
-output.print_md("✅ อัปเดตสำเร็จ: **{}** รายการ จากทั้งหมด {} รายการ".format(success_count, total_elements))
-
-if skipped_group_count:
-    output.print_md("### Grouped Doors")
-    output.print_md(
-        "Skipped **{}** grouped doors to prevent Revit from forcing the Ungroup workflow.".format(
-            skipped_group_count
-        )
-    )
-
-if error_log:
-    output.print_md("### ⚠️ **ข้อผิดพลาดที่พบ**")
-    unique_errors = list(set(error_log))
-    for log in unique_errors[:15]:
-        output.print_md("- " + log)
-
-output.print_md("\n**เสร็จสิ้น — อัปเดตข้อมูลพารามิเตอร์ประตูเรียบร้อย**")

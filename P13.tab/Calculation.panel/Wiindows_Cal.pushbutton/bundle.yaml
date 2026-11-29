@@ -1,18 +1,14 @@
 title: "Windows\nCal"
 
 tooltip: |
-  Calculate and update window elevation parameters for Revit 2026.
-  The command also loads "Windows_Tag_By_P13.rfa" when needed and sets
-  one of its window tag types as the project default.
+  [EN] Calculate and write Window elevation parameters (Base_Level, Bottom of Windows, Top of Windows) with automatic GUID sync for Windows_Tag_By_P13.rfa.
+  - Click: Open interactive preview table, scope filter (All / Active View / Selection), and QA check.
+  - Shift+Click: Instant 1-click calculation using your last saved settings.
+  - Double-click any row in the preview table to zoom directly to that window in Revit.
 
-  Calculations:
-  - Top of Windows = Base Elevation + Sill Height + Window Height
-  - Bottom of Windows = Base Elevation + Sill Height
-
-  Updated parameters:
-  1. Top of Windows
-  2. Bottom of Windows
-  3. Base_Level (created as a shared parameter when missing)
+  [TH] คำนวณค่าระดับขอบล่าง (Bottom of Windows) ขอบบน (Top of Windows) และระดับพื้นอ้างอิง (Base_Level) ของหน้าต่าง พร้อมผูก Shared Parameter GUID ให้ตรงกับแท็ก P13 อัตโนมัติ
+  - คลิกปกติ: เปิดหน้าต่างพรีวิวตรวจสอบค่าก่อนรัน เลือกขอบเขต และดับเบิลคลิกซูมดูหน้าต่างรายบานได้
+  - กด Shift+Click: คำนวณอัปเดตด่วนในคลิกเดียวตามการตั้งค่าล่าสุด
 
 author: "Permpong Taweekul (P13)"
 description: "Calculate window elevations, update window parameters, and configure the P13 window tag as the project default."
