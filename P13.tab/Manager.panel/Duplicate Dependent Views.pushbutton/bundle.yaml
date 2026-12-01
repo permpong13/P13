@@ -11,8 +11,7 @@ tooltip: |
   - Apply the entire batch in one atomic transaction with rollback on failure.
 # Thai reference: ใช้ View ที่เลือกอยู่หรือเลือกหลาย View จากรายการ; สร้างจำนวน Dependent ต่อ View; ตรวจสอบก่อนทำงาน; ยกเลิกทั้งชุดเมื่อผิดพลาด
 
-author: "P13"
-# Thai reference: ผู้พัฒนา P13
+author: "เพิ่มพงษ์ ทวีกุล (P13)"
 
 description: "Batch-create Revit dependent views from selected primary views with validation and rollback."
 # Thai reference: สร้าง Dependent View แบบกลุ่มจาก Primary View ที่เลือก พร้อมตรวจสอบและ Rollback

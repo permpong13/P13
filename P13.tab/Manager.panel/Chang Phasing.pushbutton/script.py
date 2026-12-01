@@ -1,446 +1,1331 @@
-# -*- coding: utf-8 -*-
-__title__ = "Advanced\nPhasing Filter"
-__doc__ = "Select elements using Advanced Filter UI and apply Phasing simultaneously."
 
-from pyrevit import revit, forms, script
+# -*- coding: utf-8 -*-
+# pylint: disable=import-error,invalid-name,broad-except,too-many-lines,too-many-locals,too-many-branches
+"""P13 Change Phasing — Native Revit-Style Filter & Current Phase Inspector.
+
+Compatible with Autodesk Revit 2024, 2025, and 2026+ (IronPython 2.7 & CPython 3 / .NET 8).
+"""
+from __future__ import print_function
+
+__title__ = "Change\nPhasing"
+__author__ = "Permpong Taweekul (P13)"
+__doc__ = "Inspect current element phases and batch-update Phasing safely in a native Revit UI."
+
+import codecs
 import json
 import os
+import sys
+
 import clr
+clr.AddReference("System")
+clr.AddReference("System.Data")
+clr.AddReference("System.Xml")
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
 
-clr.AddReference('PresentationFramework')
-from System.Windows.Controls import TreeViewItem, StackPanel, CheckBox, TextBlock, Orientation
-from System.Windows import Thickness, VerticalAlignment
-from System.Windows.Input import Key, Mouse, Cursors 
-
-from Autodesk.Revit.DB import *
+import System
 from System.Collections.Generic import List
+from System.Data import DataTable
+from System.Windows import (
+    CornerRadius,
+    FontWeights,
+    HorizontalAlignment,
+    Thickness,
+    VerticalAlignment,
+)
+from System.Windows.Controls import (
+    Border,
+    CheckBox,
+    ColumnDefinition,
+    Grid,
+    StackPanel,
+    TextBlock,
+    TreeViewItem,
+    Orientation,
+)
+from System.Windows import GridLength, GridUnitType
+from System.Windows.Input import Cursors, Key, Mouse
+from System.Windows.Interop import WindowInteropHelper
+from System.Windows.Markup import XamlReader
+from System.Windows.Media import Color as WpfColor, SolidColorBrush
+from System.Windows.Threading import DispatcherTimer
+
+from pyrevit import DB, forms, revit, script
+
+try:
+    from pyrevit import HOST_APP
+except Exception:
+    HOST_APP = None
 
 doc = revit.doc
 uidoc = revit.uidoc
+logger = script.get_logger()
+my_config = script.get_config()
 
-# ==========================================
-# 1. ระบบความจำตั้งค่า (Export Path)
-# ==========================================
-CONFIG_FILE = os.path.join(os.path.expanduser("~"), "pyrevit_superfilter_config.json")
+PY2 = sys.version_info[0] < 3
+TEXT_TYPE = unicode if PY2 else str  # noqa: F821
 
-def load_config():
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, 'r') as f:
-            return json.load(f)
-    return {"export_path": "", "saved_selection": []}
+KEEP_CURRENT_TOKEN = u"<Keep Current>"
+NONE_PHASE_TOKEN = u"<None>"
+ALL_PHASES_FILTER = u"<All Phases>"
+DEMO_ONLY_FILTER = u"<Demolished Elements Only>"
 
-def save_config(config):
-    with open(CONFIG_FILE, 'w') as f:
-        json.dump(config, f)
+LEGACY_CONFIG_FILE = os.path.join(os.path.expanduser("~"), "pyrevit_superfilter_config.json")
 
-config = load_config()
 
-# ==========================================
-# 2. ฟังก์ชันเจาะ Group 
-# ==========================================
-def get_unpacked_element_ids(element_ids):
-    """Unpack ElementIds from Groups recursively."""
-    unpacked_ids = set()
+# ==============================================================================
+# 1. UNIVERSAL HELPERS (REVIT 2024–2026+ SAFE)
+# ==============================================================================
+def to_text(val):
+    if val is None:
+        return u""
+    if isinstance(val, TEXT_TYPE):
+        return val
+    try:
+        return val.decode("utf-8")
+    except Exception:
+        try:
+            return TEXT_TYPE(val)
+        except Exception:
+            return u""
+
+
+def eid_int(eid):
+    if eid is None:
+        return -1
+    if hasattr(eid, "Value"):
+        return int(eid.Value)
+    if hasattr(eid, "IntegerValue"):
+        return int(eid.IntegerValue)
+    return int(eid)
+
+
+def make_eid(val):
+    try:
+        return DB.ElementId(System.Int64(int(val)))
+    except Exception:
+        return DB.ElementId(int(val))
+
+
+def safe_elem_name(el, fallback=u"Unnamed"):
+    if el is None:
+        return fallback
+    try:
+        nm = getattr(el, "Name", None)
+        if nm:
+            return to_text(nm)
+    except Exception:
+        pass
+    try:
+        nm = DB.Element.Name.GetValue(el)
+        if nm:
+            return to_text(nm)
+    except Exception:
+        pass
+    return fallback
+
+
+def make_brush(r, g, b):
+    br = SolidColorBrush(WpfColor.FromRgb(r, g, b))
+    if br.CanFreeze:
+        br.Freeze()
+    return br
+
+
+BR_TEXT_MAIN = make_brush(34, 34, 34)
+BR_TEXT_MUTED = make_brush(102, 102, 102)
+BR_BADGE_BG = make_brush(238, 244, 249)
+BR_BADGE_BORDER = make_brush(188, 212, 232)
+BR_BADGE_TEXT = make_brush(0, 90, 158)
+BR_DEMO_BG = make_brush(253, 237, 237)
+BR_DEMO_BORDER = make_brush(229, 169, 169)
+BR_DEMO_TEXT = make_brush(158, 28, 28)
+BR_MIXED_BG = make_brush(243, 243, 243)
+BR_MIXED_BORDER = make_brush(204, 204, 204)
+
+
+# ==============================================================================
+# 2. FAILURE PREPROCESSOR (PREVENTS FORCED UNGROUP DIALOGS!)
+# ==============================================================================
+class SafePhasingFailuresPreprocessor(DB.IFailuresPreprocessor):
+    __namespace__ = "P13ChangePhasingPro"
+
+    def __init__(self):
+        self.had_group_or_error = False
+
+    def PreprocessFailures(self, failuresAccessor):
+        try:
+            for fmsg in list(failuresAccessor.GetFailureMessages()):
+                sev = fmsg.GetSeverity()
+                desc = to_text(fmsg.GetDescriptionText()).lower()
+                if "group" in desc and ("edit mode" in desc or "ungroup" in desc):
+                    self.had_group_or_error = True
+                    return DB.FailureProcessingResult.ProceedWithRollBack
+                if sev == DB.FailureSeverity.Warning:
+                    failuresAccessor.DeleteWarning(fmsg)
+                elif sev == DB.FailureSeverity.Error:
+                    self.had_group_or_error = True
+                    return DB.FailureProcessingResult.ProceedWithRollBack
+        except Exception:
+            pass
+        return DB.FailureProcessingResult.Continue
+
+
+# ==============================================================================
+# 3. PHASE & ELEMENT METADATA EXTRACTOR
+# ==============================================================================
+class ElementPhaseRecord(object):
+    """Lightweight cached metadata for fast TreeView & Inspector rendering."""
+
+    def __init__(
+        self,
+        key_uid,
+        eid,
+        is_linked,
+        doc_title,
+        cat_name,
+        type_name,
+        level_name,
+        workset_name,
+        created_name,
+        demo_name,
+        view_status,
+        group_label,
+        has_phasing,
+    ):
+        self.key_uid = key_uid
+        self.eid = eid
+        self.id_int = eid_int(eid)
+        self.is_linked = is_linked
+        self.doc_title = doc_title
+        self.cat_name = cat_name
+        self.type_name = type_name
+        self.level_name = level_name
+        self.workset_name = workset_name
+        self.created_name = created_name
+        self.demo_name = demo_name
+        self.view_status = view_status
+        self.group_label = group_label
+        self.has_phasing = has_phasing
+
+        if not has_phasing:
+            self.phase_summary = u"No Phasing"
+        elif demo_name and demo_name != u"None":
+            self.phase_summary = u"{} -> Demo: {}".format(created_name, demo_name)
+        else:
+            self.phase_summary = created_name
+
+
+def get_ordered_project_phases(target_doc):
+    """Return project Phase elements in exact Revit chronological timeline order."""
+    ordered = []
+    try:
+        for ph in target_doc.Phases:
+            ordered.append(ph)
+        if ordered:
+            return ordered
+    except Exception:
+        pass
+    return list(DB.FilteredElementCollector(target_doc).OfClass(DB.Phase).ToElements())
+
+
+def get_active_view_phase_context(target_doc, view):
+    """Read the active view's own Phase and Phase Filter names."""
+    view_name = safe_elem_name(view, u"Unknown View")
+    phase_name = u"N/A"
+    filter_name = u"N/A"
+    if view is None:
+        return view_name, phase_name, filter_name
+
+    try:
+        p_ph = view.get_Parameter(DB.BuiltInParameter.VIEW_PHASE)
+        if p_ph and p_ph.HasValue:
+            ph_el = target_doc.GetElement(p_ph.AsElementId())
+            if ph_el:
+                phase_name = safe_elem_name(ph_el, u"N/A")
+    except Exception:
+        pass
+
+    try:
+        p_flt = view.get_Parameter(DB.BuiltInParameter.VIEW_PHASE_FILTER)
+        if p_flt and p_flt.HasValue:
+            flt_el = target_doc.GetElement(p_flt.AsElementId())
+            if flt_el:
+                filter_name = safe_elem_name(flt_el, u"None")
+            else:
+                filter_name = u"None (Show All)"
+    except Exception:
+        pass
+
+    return view_name, phase_name, filter_name
+
+
+def read_element_phase_names(el, phase_lookup):
+    """Return (has_phasing, phase_created_name, phase_demolished_name)."""
+    has_phasing = False
+    created_name = u"No Phasing"
+    demo_name = u"None"
+
+    try:
+        if hasattr(el, "HasPhases") and not el.HasPhases():
+            return False, u"No Phasing", u"None"
+    except Exception:
+        pass
+
+    try:
+        p_cr = el.get_Parameter(DB.BuiltInParameter.PHASE_CREATED)
+        if p_cr and p_cr.StorageType == DB.StorageType.ElementId:
+            has_phasing = True
+            cid = eid_int(p_cr.AsElementId())
+            created_name = phase_lookup.get(cid, u"Unassigned")
+    except Exception:
+        pass
+
+    try:
+        p_dm = el.get_Parameter(DB.BuiltInParameter.PHASE_DEMOLISHED)
+        if p_dm and p_dm.StorageType == DB.StorageType.ElementId:
+            has_phasing = True
+            did = eid_int(p_dm.AsElementId())
+            if did != -1 and did in phase_lookup:
+                demo_name = phase_lookup[did]
+    except Exception:
+        pass
+
+    return has_phasing, created_name, demo_name
+
+
+def read_view_phase_status(el, active_view_id, is_linked):
+    """Return ElementOnPhaseStatus string ('New', 'Existing', 'Demolished', etc.)."""
+    if is_linked or active_view_id is None:
+        return u"-"
+    try:
+        st = el.GetPhaseStatus(active_view_id)
+        st_txt = to_text(st)
+        if st_txt == u"None":
+            return u"-"
+        return st_txt
+    except Exception:
+        return u"-"
+
+
+def unpack_elements_recursive(target_doc, element_ids, visited=None):
+    """Recursively unpack Group members while avoiding infinite loops."""
+    if visited is None:
+        visited = set()
+    result = []
     for eid in element_ids:
-        el = doc.GetElement(eid)
-        if isinstance(el, Group):
-            member_ids = el.GetMemberIds()
-            if member_ids:
-                unpacked_ids.update(get_unpacked_element_ids(member_ids))
-        elif el:
-            unpacked_ids.add(eid)
-    return unpacked_ids
+        iv = eid_int(eid)
+        if iv in visited:
+            continue
+        visited.add(iv)
+        el = target_doc.GetElement(eid)
+        if el is None:
+            continue
+        if isinstance(el, DB.Group):
+            try:
+                mem_ids = el.GetMemberIds()
+                if mem_ids:
+                    result.extend(unpack_elements_recursive(target_doc, mem_ids, visited))
+            except Exception:
+                pass
+        else:
+            result.append(el)
+    return result
 
-# ==========================================
-# 3. คลาสควบคุม Main Window
-# ==========================================
-class SuperFilterWindow(forms.WPFWindow):
-    def __init__(self, xaml_file_name):
-        forms.WPFWindow.__init__(self, xaml_file_name)
-        
-        self.selection_ids = uidoc.Selection.GetElementIds()
+
+# ==============================================================================
+# 4. MAIN REVIT-NATIVE WINDOW CONTROLLER
+# ==============================================================================
+class PhasingFilterController(object):
+    def __init__(self, xaml_path):
+        with codecs.open(xaml_path, "r", "utf-8") as xf:
+            xaml_text = xf.read()
+        self.win = XamlReader.Parse(xaml_text)
+
+        try:
+            hwnd = HOST_APP.uiapp.MainWindowHandle if HOST_APP else System.IntPtr.Zero
+            if hwnd != System.IntPtr.Zero:
+                WindowInteropHelper(self.win).Owner = hwnd
+        except Exception:
+            pass
+
+        self.initial_selection_ids = list(uidoc.Selection.GetElementIds())
+        self.ordered_phases = get_ordered_project_phases(doc)
+        self.phase_by_name = {}
+        self.phase_index_by_name = {}
+        for idx, ph in enumerate(self.ordered_phases):
+            pname = safe_elem_name(ph, u"Phase {}".format(idx + 1))
+            self.phase_by_name[pname] = ph
+            self.phase_index_by_name[pname] = idx
+
+        self.records_by_uid = {}
+        self.all_scanned_records = []
         self.node_children = {}
-        self.leaf_checkboxes = [] 
-        self.phase_dict = {}
-        
-        # ผูกปุ่ม Actions หลัก (ของ S-Filter เดิม)[cite: 1]
-        if hasattr(self, 'btn_run'): self.btn_run.Click += self.run_select
-        if hasattr(self, 'btn_isolate'): self.btn_isolate.Click += self.run_isolate
-        if hasattr(self, 'btn_hide'): self.btn_hide.Click += self.run_hide
-        if hasattr(self, 'btn_highlight'): self.btn_highlight.Click += self.run_highlight
-        if hasattr(self, 'btn_filter_param'): self.btn_filter_param.Click += self.run_parameter_filter
-            
-        # ผูกปุ่ม Phasing Control (ปุ่มใหม่ของเรา)
-        if hasattr(self, 'btn_apply_phasing'): self.btn_apply_phasing.Click += self.run_change_phasing
+        self.node_records = {}
+        self.leaf_checkboxes = []
+        self._suppress_check_events = False
 
-        # ผูกปุ่ม Memory[cite: 1]
-        if hasattr(self, 'btn_save_mem'): self.btn_save_mem.Click += self.run_save_memory
-        if hasattr(self, 'btn_restore_mem'): self.btn_restore_mem.Click += self.run_restore_memory
-            
-        # ผูกปุ่มควบคุม Tree View[cite: 1]
-        if hasattr(self, 'btn_check_all'): self.btn_check_all.Click += self.check_all_items
-        if hasattr(self, 'btn_uncheck_all'): self.btn_uncheck_all.Click += self.uncheck_all_items
-        if hasattr(self, 'btn_expand_all'): self.btn_expand_all.Click += self.expand_all_items
-        if hasattr(self, 'btn_collapse_all'): self.btn_collapse_all.Click += self.collapse_all_items
-        if hasattr(self, 'btn_invert_all'): self.btn_invert_all.Click += self.invert_all_items
-            
-        # ผูกการเปลี่ยนแปลงสถานะต่างๆ[cite: 1]
-        if hasattr(self, 'rad_current_sel'): self.rad_current_sel.Checked += self.refresh_tree
-        if hasattr(self, 'rad_all_model'): self.rad_all_model.Checked += self.refresh_tree
-        if hasattr(self, 'rad_visible_view'): self.rad_visible_view.Checked += self.refresh_tree
-        if hasattr(self, 'cmb_grouping'): self.cmb_grouping.SelectionChanged += self.refresh_tree
-        if hasattr(self, 'chk_include_links'): self.chk_include_links.Click += self.refresh_tree
-            
-        if hasattr(self, 'txt_search'):
-            self.txt_search.KeyDown += self.on_search_enter
-            
-        # เริ่มโหลดข้อมูลเข้า UI
-        self.populate_phases()
-        self.populate_categories()
+        self._search_timer = DispatcherTimer()
+        self._search_timer.Interval = System.TimeSpan.FromMilliseconds(220)
+        self._search_timer.Tick += self._on_search_tick
 
-    # --- ฟังก์ชันโหลดข้อมูล Phase ลง ComboBox ---
-    def populate_phases(self):
-        phases = FilteredElementCollector(doc).OfClass(Phase).ToElements()
-        if not phases: return
-        
-        self.phase_dict = {phase.Name: phase for phase in phases}
-        phase_names = sorted(self.phase_dict.keys())
-        
-        if hasattr(self, 'cmb_phase_created'):
-            self.cmb_phase_created.ItemsSource = phase_names
-            if phase_names: self.cmb_phase_created.SelectedIndex = 0
-            
-        if hasattr(self, 'cmb_phase_demolished'):
-            phase_names_demo = ['<None>'] + phase_names
-            self.cmb_phase_demolished.ItemsSource = phase_names_demo
-            self.cmb_phase_demolished.SelectedIndex = 0
+        self._bind_controls()
+        self._populate_header_and_dropdowns()
 
-    # --- ฟังก์ชันระบบ Tree View (นำมาจาก S-Filter เดิม)[cite: 1] ---
-    def on_search_enter(self, sender, args):
-        if args.Key == Key.Enter:
-            self.populate_categories()
+        if self.initial_selection_ids:
+            self.rad_current_sel.IsChecked = True
+        else:
+            self.rad_visible_view.IsChecked = True
 
-    def on_node_check(self, sender, args):
-        is_checked = sender.IsChecked
-        def cascade(parent_chk, state):
-            if parent_chk in self.node_children:
-                for child in self.node_children[parent_chk]:
-                    child.IsChecked = state
-                    cascade(child, state)
-        cascade(sender, is_checked)
+        self.scan_model_elements()
+        self.rebuild_tree()
 
-    def check_all_items(self, sender, args):
-        if hasattr(self, 'root_chk'):
-            self.root_chk.IsChecked = True
-            self.on_node_check(self.root_chk, None)
+    def _bind_controls(self):
+        w = self.win
+        self.lbl_active_view = w.FindName("lbl_active_view")
+        self.lbl_view_phase = w.FindName("lbl_view_phase")
+        self.lbl_phase_filter = w.FindName("lbl_phase_filter")
+        self.btn_refresh = w.FindName("btn_refresh")
 
-    def uncheck_all_items(self, sender, args):
-        if hasattr(self, 'root_chk'):
-            self.root_chk.IsChecked = False
-            self.on_node_check(self.root_chk, None)
-            
-    def invert_all_items(self, sender, args):
-        for chk, _ in self.leaf_checkboxes:
-            chk.IsChecked = not chk.IsChecked
-            
-    def _expand_nodes(self, items, state):
-        for item in items:
-            item.IsExpanded = state
-            self._expand_nodes(item.Items, state)
+        self.txt_search = w.FindName("txt_search")
+        self.btn_clear_search = w.FindName("btn_clear_search")
+        self.btn_expand_all = w.FindName("btn_expand_all")
+        self.btn_collapse_all = w.FindName("btn_collapse_all")
+        self.ui_treeview = w.FindName("ui_treeview")
 
-    def expand_all_items(self, sender, args):
-        self._expand_nodes(self.ui_treeview.Items, True)
+        self.btn_check_all = w.FindName("btn_check_all")
+        self.btn_uncheck_all = w.FindName("btn_uncheck_all")
+        self.btn_invert_all = w.FindName("btn_invert_all")
+        self.btn_save_mem = w.FindName("btn_save_mem")
+        self.btn_restore_mem = w.FindName("btn_restore_mem")
 
-    def collapse_all_items(self, sender, args):
-        self._expand_nodes(self.ui_treeview.Items, False)
-        if hasattr(self, 'root_item'): self.root_item.IsExpanded = True
+        self.rad_current_sel = w.FindName("rad_current_sel")
+        self.rad_visible_view = w.FindName("rad_visible_view")
+        self.rad_all_model = w.FindName("rad_all_model")
+        self.cmb_grouping = w.FindName("cmb_grouping")
+        self.cmb_filter_phase = w.FindName("cmb_filter_phase")
+        self.chk_include_links = w.FindName("chk_include_links")
+        self.chk_exp_host = w.FindName("chk_exp_host")
+        self.chk_exp_level = w.FindName("chk_exp_level")
 
-    def refresh_tree(self, sender, args):
-        self.populate_categories()
+        self.lbl_inspector_summary = w.FindName("lbl_inspector_summary")
+        self.dg_inspector = w.FindName("dg_inspector")
 
-    def create_tree_node(self, name, count):
-        item = TreeViewItem()
-        sp = StackPanel()
-        sp.Orientation = Orientation.Horizontal
-        sp.Margin = Thickness(0, 2, 0, 2)
-        
-        chk = CheckBox()
-        chk.IsChecked = False 
-        chk.VerticalAlignment = VerticalAlignment.Center
-        chk.Margin = Thickness(0, 0, 5, 0)
-        chk.Click += self.on_node_check 
-        
-        txt = TextBlock()
-        txt.Text = "{}   [{}]".format(name, count)
-        txt.VerticalAlignment = VerticalAlignment.Center
-        
-        sp.Children.Add(chk)
-        sp.Children.Add(txt)
-        item.Header = sp
-        return item, chk
+        self.cmb_phase_created = w.FindName("cmb_phase_created")
+        self.cmb_phase_demolished = w.FindName("cmb_phase_demolished")
+        self.chk_unpack_groups = w.FindName("chk_unpack_groups")
+        self.btn_apply_phasing = w.FindName("btn_apply_phasing")
 
-    def populate_categories(self):
-        if not hasattr(self, 'ui_treeview'): return
+        self.lbl_status = w.FindName("lbl_status")
+        self.btn_run = w.FindName("btn_run")
+        self.btn_isolate = w.FindName("btn_isolate")
+        self.btn_highlight = w.FindName("btn_highlight")
+        self.btn_reset_hl = w.FindName("btn_reset_hl")
+        self.btn_hide = w.FindName("btn_hide")
+        self.btn_close = w.FindName("btn_close")
+
+        # Wire events
+        self.btn_refresh.Click += self._on_full_rescan
+        self.txt_search.TextChanged += self._on_search_changed
+        self.txt_search.KeyDown += self._on_search_keydown
+        self.btn_clear_search.Click += self._on_clear_search
+        self.btn_expand_all.Click += lambda _s, _a: self._set_expanded_all(True)
+        self.btn_collapse_all.Click += lambda _s, _a: self._set_expanded_all(False)
+
+        self.ui_treeview.SelectedItemChanged += self._on_tree_selection_changed
+        self.dg_inspector.MouseDoubleClick += self._on_inspector_double_click
+
+        self.btn_check_all.Click += lambda _s, _a: self._check_all(True)
+        self.btn_uncheck_all.Click += lambda _s, _a: self._check_all(False)
+        self.btn_invert_all.Click += self._on_invert_checks
+        self.btn_save_mem.Click += self._on_save_memory
+        self.btn_restore_mem.Click += self._on_restore_memory
+
+        self.rad_current_sel.Click += self._on_full_rescan
+        self.rad_visible_view.Click += self._on_full_rescan
+        self.rad_all_model.Click += self._on_full_rescan
+        self.chk_include_links.Click += self._on_full_rescan
+
+        self.cmb_grouping.SelectionChanged += lambda _s, _a: self.rebuild_tree()
+        self.cmb_filter_phase.SelectionChanged += lambda _s, _a: self.rebuild_tree()
+
+        self.btn_apply_phasing.Click += self._on_apply_phasing
+        self.btn_run.Click += self._on_select_in_model
+        self.btn_isolate.Click += self._on_isolate
+        self.btn_highlight.Click += self._on_highlight
+        self.btn_reset_hl.Click += self._on_reset_highlight
+        self.btn_hide.Click += self._on_hide
+        self.btn_close.Click += lambda _s, _a: self.win.Close()
+
+    def _populate_header_and_dropdowns(self):
+        v_name, v_phase, v_filter = get_active_view_phase_context(doc, doc.ActiveView)
+        self.lbl_active_view.Text = v_name
+        self.lbl_view_phase.Text = v_phase
+        self.lbl_phase_filter.Text = v_filter
+
+        phase_names = [safe_elem_name(p) for p in self.ordered_phases]
+
+        # Filter dropdown
+        self.cmb_filter_phase.Items.Clear()
+        self.cmb_filter_phase.Items.Add(ALL_PHASES_FILTER)
+        self.cmb_filter_phase.Items.Add(DEMO_ONLY_FILTER)
+        for pn in phase_names:
+            self.cmb_filter_phase.Items.Add(pn)
+        self.cmb_filter_phase.SelectedIndex = 0
+
+        # Target Phase Created & Demolished dropdowns
+        self.cmb_phase_created.Items.Clear()
+        self.cmb_phase_created.Items.Add(KEEP_CURRENT_TOKEN)
+        for pn in phase_names:
+            self.cmb_phase_created.Items.Add(pn)
+        # Default to active view phase if available, else first phase
+        if v_phase in phase_names:
+            self.cmb_phase_created.SelectedItem = v_phase
+        elif phase_names:
+            self.cmb_phase_created.SelectedIndex = 1
+        else:
+            self.cmb_phase_created.SelectedIndex = 0
+
+        self.cmb_phase_demolished.Items.Clear()
+        self.cmb_phase_demolished.Items.Add(KEEP_CURRENT_TOKEN)
+        self.cmb_phase_demolished.Items.Add(NONE_PHASE_TOKEN)
+        for pn in phase_names:
+            self.cmb_phase_demolished.Items.Add(pn)
+        self.cmb_phase_demolished.SelectedIndex = 0
+
+    # ------------------------------------------------------------------
+    # Model Scanning (Caches Current Phase per Element)
+    # ------------------------------------------------------------------
+    def scan_model_elements(self):
         Mouse.OverrideCursor = Cursors.Wait
+        self.records_by_uid = {}
+        self.all_scanned_records = []
+
+        try:
+            active_view = doc.ActiveView
+            active_view_id = active_view.Id if active_view else None
+
+            doc_entries = [(doc, False, u"Host Model")]
+            if bool(self.chk_include_links.IsChecked):
+                for lnk in DB.FilteredElementCollector(doc).OfClass(DB.RevitLinkInstance):
+                    ldoc = lnk.GetLinkDocument()
+                    if ldoc:
+                        doc_entries.append((ldoc, True, safe_elem_name(lnk, ldoc.Title)))
+
+            for t_doc, is_linked, doc_label in doc_entries:
+                phase_lookup = {}
+                for ph in get_ordered_project_phases(t_doc):
+                    phase_lookup[eid_int(ph.Id)] = safe_elem_name(ph, u"Unnamed Phase")
+
+                level_cache = {}
+                ws_table = t_doc.GetWorksetTable() if t_doc.IsWorkshared else None
+
+                raw_elems = []
+                if bool(self.rad_current_sel.IsChecked):
+                    if not is_linked and self.initial_selection_ids:
+                        for sid in self.initial_selection_ids:
+                            el = t_doc.GetElement(sid)
+                            if el is not None:
+                                raw_elems.append(el)
+                elif bool(self.rad_visible_view.IsChecked):
+                    if not is_linked and active_view_id is not None:
+                        raw_elems = list(
+                            DB.FilteredElementCollector(t_doc, active_view_id)
+                            .WhereElementIsNotElementType()
+                            .ToElements()
+                        )
+                    elif is_linked:
+                        raw_elems = list(
+                            DB.FilteredElementCollector(t_doc)
+                            .WhereElementIsNotElementType()
+                            .ToElements()
+                        )
+                else:
+                    raw_elems = list(
+                        DB.FilteredElementCollector(t_doc)
+                        .WhereElementIsNotElementType()
+                        .ToElements()
+                    )
+
+                for el in raw_elems:
+                    try:
+                        cat = el.Category
+                        if cat is None or isinstance(el, DB.ElementType):
+                            continue
+                        # Skip internal helper categories without meaningful geometry/phasing
+                        if cat.CategoryType == DB.CategoryType.Internal:
+                            continue
+
+                        cat_name = safe_elem_name(cat, u"Uncategorized")
+                        if is_linked:
+                            cat_name = u"[Link] {}".format(cat_name)
+
+                        if isinstance(el, DB.FamilyInstance) and el.Symbol:
+                            fam_nm = safe_elem_name(el.Symbol.Family, u"Family")
+                            sym_nm = safe_elem_name(el.Symbol, u"Type")
+                            type_name = u"{} : {}".format(fam_nm, sym_nm)
+                        else:
+                            tid = el.GetTypeId()
+                            t_el = t_doc.GetElement(tid) if tid != DB.ElementId.InvalidElementId else None
+                            type_name = safe_elem_name(t_el or el, type(el).__name__)
+
+                        # Level lookup
+                        lvl_name = u"No Level"
+                        lid = getattr(el, "LevelId", DB.ElementId.InvalidElementId)
+                        if lid and lid != DB.ElementId.InvalidElementId:
+                            lid_i = eid_int(lid)
+                            if lid_i not in level_cache:
+                                l_obj = t_doc.GetElement(lid)
+                                level_cache[lid_i] = safe_elem_name(l_obj, u"No Level")
+                            lvl_name = level_cache[lid_i]
+
+                        # Workset lookup
+                        ws_name = u"No Workset"
+                        if ws_table is not None:
+                            try:
+                                ws = ws_table.GetWorkset(el.WorksetId)
+                                if ws:
+                                    ws_name = to_text(ws.Name)
+                            except Exception:
+                                pass
+
+                        # Group / Link label
+                        grp_label = u"Link: {}".format(doc_label) if is_linked else u"Model"
+                        if not is_linked:
+                            if isinstance(el, DB.Group):
+                                grp_label = u"Group Header ({})".format(safe_elem_name(el))
+                            else:
+                                gid = getattr(el, "GroupId", DB.ElementId.InvalidElementId)
+                                if gid and gid != DB.ElementId.InvalidElementId:
+                                    g_el = t_doc.GetElement(gid)
+                                    grp_label = u"In Group: {}".format(safe_elem_name(g_el, u"Group"))
+
+                        has_ph, cr_name, dm_name = read_element_phase_names(el, phase_lookup)
+                        v_status = read_view_phase_status(el, active_view_id, is_linked)
+
+                        uid = u"{}:{}".format(doc_label if is_linked else u"HOST", eid_int(el.Id))
+                        rec = ElementPhaseRecord(
+                            key_uid=uid,
+                            eid=el.Id,
+                            is_linked=is_linked,
+                            doc_title=doc_label,
+                            cat_name=cat_name,
+                            type_name=type_name,
+                            level_name=lvl_name,
+                            workset_name=ws_name,
+                            created_name=cr_name,
+                            demo_name=dm_name,
+                            view_status=v_status,
+                            group_label=grp_label,
+                            has_phasing=has_ph,
+                        )
+                        self.records_by_uid[uid] = rec
+                        self.all_scanned_records.append(rec)
+                    except Exception:
+                        continue
+        finally:
+            Mouse.OverrideCursor = None
+
+    # ------------------------------------------------------------------
+    # Tree Building with Inline Current Phase Badges
+    # ------------------------------------------------------------------
+    def _summarize_records_phase(self, rec_list):
+        """Compute concise phase badge text + badge style for any list of records."""
+        summaries = set()
+        has_demo = False
+        for r in rec_list:
+            summaries.add(r.phase_summary)
+            if r.demo_name and r.demo_name != u"None":
+                has_demo = True
+
+        if not summaries:
+            return u"-", False, False
+        if len(summaries) == 1:
+            only_val = next(iter(summaries))
+            return only_val, has_demo, False
+        # Summarize by distinct Phase Created if cleaner
+        created_set = set(r.created_name for r in rec_list)
+        if len(created_set) == 1 and has_demo:
+            return u"{} (+Demolished)".format(next(iter(created_set))), True, True
+        return u"Mixed ({} Phases)".format(len(summaries)), has_demo, True
+
+    def _create_revit_tree_node(self, title_text, rec_list, is_bold=False):
+        tvi = TreeViewItem()
+        row_grid = Grid()
+        row_grid.Margin = Thickness(0, 1, 4, 1)
+
+        col_left = ColumnDefinition()
+        col_left.Width = GridLength(1, GridUnitType.Star)
+        col_right = ColumnDefinition()
+        col_right.Width = GridLength.Auto
+        row_grid.ColumnDefinitions.Add(col_left)
+        row_grid.ColumnDefinitions.Add(col_right)
+
+        left_sp = StackPanel()
+        left_sp.Orientation = Orientation.Horizontal
+        left_sp.VerticalAlignment = VerticalAlignment.Center
+
+        chk = CheckBox()
+        chk.IsChecked = False
+        chk.VerticalAlignment = VerticalAlignment.Center
+        chk.Margin = Thickness(0, 0, 6, 0)
+        chk.Click += self._on_checkbox_clicked
+
+        lbl_title = TextBlock()
+        lbl_title.Text = title_text
+        lbl_title.Foreground = BR_TEXT_MAIN
+        lbl_title.VerticalAlignment = VerticalAlignment.Center
+        if is_bold:
+            lbl_title.FontWeight = FontWeights.SemiBold
+
+        left_sp.Children.Add(chk)
+        left_sp.Children.Add(lbl_title)
+        Grid.SetColumn(left_sp, 0)
+        row_grid.Children.Add(left_sp)
+
+        # Right side: Current Phase Pill + Element Count
+        right_sp = StackPanel()
+        right_sp.Orientation = Orientation.Horizontal
+        right_sp.VerticalAlignment = VerticalAlignment.Center
+        right_sp.HorizontalAlignment = HorizontalAlignment.Right
+        right_sp.Margin = Thickness(10, 0, 0, 0)
+
+        phase_txt, has_demo, is_mixed = self._summarize_records_phase(rec_list)
+
+        badge = Border()
+        badge.CornerRadius = CornerRadius(2)
+        badge.BorderThickness = Thickness(1)
+        badge.Padding = Thickness(6, 1, 6, 1)
+        badge.Margin = Thickness(0, 0, 6, 0)
+
+        badge_lbl = TextBlock()
+        badge_lbl.Text = phase_txt
+        badge_lbl.FontSize = 11
+
+        if has_demo and not is_mixed:
+            badge.Background = BR_DEMO_BG
+            badge.BorderBrush = BR_DEMO_BORDER
+            badge_lbl.Foreground = BR_DEMO_TEXT
+        elif is_mixed:
+            badge.Background = BR_MIXED_BG
+            badge.BorderBrush = BR_MIXED_BORDER
+            badge_lbl.Foreground = BR_TEXT_MUTED
+        else:
+            badge.Background = BR_BADGE_BG
+            badge.BorderBrush = BR_BADGE_BORDER
+            badge_lbl.Foreground = BR_BADGE_TEXT
+
+        badge.Child = badge_lbl
+        right_sp.Children.Add(badge)
+
+        lbl_cnt = TextBlock()
+        lbl_cnt.Text = u"[{}]".format(len(rec_list))
+        lbl_cnt.Foreground = BR_TEXT_MUTED
+        lbl_cnt.Width = 44
+        lbl_cnt.VerticalAlignment = VerticalAlignment.Center
+        right_sp.Children.Add(lbl_cnt)
+
+        Grid.SetColumn(right_sp, 1)
+        row_grid.Children.Add(right_sp)
+
+        tvi.Header = row_grid
+        self.node_records[tvi] = rec_list
+        return tvi, chk
+
+    def rebuild_tree(self):
+        if self.ui_treeview is None:
+            return
         self.ui_treeview.Items.Clear()
         self.node_children = {}
+        self.node_records = {}
         self.leaf_checkboxes = []
-        elements = []
-        
-        try:
-            target_docs = [doc]
-            if hasattr(self, 'chk_include_links') and self.chk_include_links.IsChecked:
-                links = FilteredElementCollector(doc).OfClass(RevitLinkInstance).ToElements()
-                for link in links:
-                    ldoc = link.GetLinkDocument()
-                    if ldoc: target_docs.append(ldoc)
 
-            for t_doc in target_docs:
-                try:
-                    if hasattr(self, 'rad_current_sel') and self.rad_current_sel.IsChecked:
-                        if self.selection_ids and not t_doc.IsLinked: 
-                            elements.extend([t_doc.GetElement(eid) for eid in self.selection_ids])
-                    elif hasattr(self, 'rad_visible_view') and self.rad_visible_view.IsChecked:
-                        if not t_doc.IsLinked:
-                            elements.extend([el for el in FilteredElementCollector(t_doc, doc.ActiveView.Id).WhereElementIsNotElementType().ToElements() if el.Category])
-                        else:
-                            elements.extend([el for el in FilteredElementCollector(t_doc).WhereElementIsNotElementType().ToElements() if el.Category])
-                    elif hasattr(self, 'rad_all_model') and self.rad_all_model.IsChecked:
-                        elements.extend([el for el in FilteredElementCollector(t_doc).WhereElementIsNotElementType().ToElements() if el.Category])
-                except:
-                    pass
+        search_q = to_text(self.txt_search.Text).strip().lower()
+        phase_flt = to_text(self.cmb_filter_phase.SelectedItem or ALL_PHASES_FILTER)
+        group_mode = self.cmb_grouping.SelectedIndex if self.cmb_grouping.SelectedIndex >= 0 else 0
 
-            search_text = self.txt_search.Text.lower() if hasattr(self, 'txt_search') else ""
-            group_mode = 0
-            if hasattr(self, 'cmb_grouping'): group_mode = self.cmb_grouping.SelectedIndex
-                
-            tree_dict = {}
-            total_elements = len(elements)
-            
-            # Progress Bar ตอนจัดกลุ่ม[cite: 1]
-            with forms.ProgressBar(title='Scanning Model Elements...', cancellable=False) as pb:
-                for i, el in enumerate(elements):
-                    if i % 50 == 0: pb.update_progress(i, total_elements)
-                        
-                    cat_name = el.Category.Name if el.Category else "Uncategorized"
-                    type_name = "{} : {}".format(el.Symbol.Family.Name, el.Name) if (isinstance(el, FamilyInstance) and el.Symbol) else getattr(el, 'Name', type(el).__name__)
-                    if not type_name: type_name = "Unknown Type"
-                    
-                    if search_text and search_text not in cat_name.lower() and search_text not in type_name.lower():
-                        continue
-                        
-                    lvl_name = "No Level"
-                    if el.LevelId != ElementId.InvalidElementId:
-                        el_doc = el.Document 
-                        lvl_obj = el_doc.GetElement(el.LevelId) 
-                        if lvl_obj: lvl_name = lvl_obj.Name
-                        
-                    ws_name = "No Workset"
-                    if doc.IsWorkshared and hasattr(el, 'WorksetId'):
-                        try:
-                            el_doc = el.Document
-                            ws_obj = el_doc.GetWorksetTable().GetWorkset(el.WorksetId)
-                            if ws_obj: ws_name = ws_obj.Name
-                        except: pass
+        filtered = []
+        for rec in self.all_scanned_records:
+            if phase_flt == DEMO_ONLY_FILTER:
+                if not rec.demo_name or rec.demo_name == u"None":
+                    continue
+            elif phase_flt != ALL_PHASES_FILTER:
+                if rec.created_name != phase_flt and rec.demo_name != phase_flt:
+                    continue
 
-                    if group_mode == 0: key1, key2 = cat_name, type_name
-                    elif group_mode == 1: key1, key2 = lvl_name, "{} > {}".format(cat_name, type_name)
-                    elif group_mode == 2: key1, key2 = ws_name, "{} > {}".format(cat_name, type_name)
-                        
-                    if key1 not in tree_dict: tree_dict[key1] = {}
-                    if key2 not in tree_dict[key1]: tree_dict[key1][key2] = []
-                    tree_dict[key1][key2].append(el.Id)
+            if search_q:
+                haystack = u"{} {} {} {} {}".format(
+                    rec.cat_name, rec.type_name, rec.phase_summary, rec.level_name, rec.id_int
+                ).lower()
+                if search_q not in haystack:
+                    continue
 
-            if not tree_dict: return
+            filtered.append(rec)
 
-            self.root_item, self.root_chk = self.create_tree_node("All Filtered Elements", sum([len(ids) for c in tree_dict.values() for ids in c.values()]))
-            self.ui_treeview.Items.Add(self.root_item)
-            self.node_children[self.root_chk] = []
-            
-            for key1 in sorted(tree_dict.keys()):
-                k1_eids = [eid for t_list in tree_dict[key1].values() for eid in t_list]
-                k1_item, k1_chk = self.create_tree_node(key1, len(k1_eids))
-                self.node_children[self.root_chk].append(k1_chk)
-                self.node_children[k1_chk] = []
-                self.root_item.Items.Add(k1_item)
-                
-                for key2 in sorted(tree_dict[key1].keys()):
-                    k2_eids = tree_dict[key1][key2]
-                    k2_item, k2_chk = self.create_tree_node(key2, len(k2_eids))
+        if not filtered:
+            self._refresh_inspector_table([])
+            self._update_status_bar()
+            return
+
+        # Build 3-level or 2-level hierarchy depending on group_mode
+        # Mode 0: Current Phase > Category > Type
+        # Mode 1: Category > Type > Current Phase (expands phase breakdown per Type!)
+        # Mode 2: Level > Category > Type
+        # Mode 3: Workset > Category > Type
+        tree_map = {}
+        for rec in filtered:
+            if group_mode == 0:
+                k1, k2, k3 = rec.phase_summary, rec.cat_name, rec.type_name
+            elif group_mode == 1:
+                k1, k2, k3 = rec.cat_name, rec.type_name, u"Phase: {}".format(rec.phase_summary)
+            elif group_mode == 2:
+                k1, k2, k3 = rec.level_name, rec.cat_name, rec.type_name
+            else:
+                k1, k2, k3 = rec.workset_name, rec.cat_name, rec.type_name
+
+            tree_map.setdefault(k1, {}).setdefault(k2, {}).setdefault(k3, []).append(rec)
+
+        def sort_phase_first_key(label):
+            # Keep project chronological phase order when grouping by Phase!
+            base_ph = label.split(u" -> ")[0]
+            if base_ph in self.phase_index_by_name:
+                return (0, self.phase_index_by_name[base_ph], label.lower())
+            return (1, 999, label.lower())
+
+        root_tvi, root_chk = self._create_revit_tree_node(
+            u"All Filtered Elements", filtered, is_bold=True
+        )
+        self.root_item = root_tvi
+        self.root_chk = root_chk
+        self.node_children[root_chk] = []
+        self.ui_treeview.Items.Add(root_tvi)
+
+        k1_keys = sorted(
+            tree_map.keys(),
+            key=sort_phase_first_key if group_mode == 0 else lambda s: s.lower(),
+        )
+
+        for k1 in k1_keys:
+            k1_recs = [r for d2 in tree_map[k1].values() for recs in d2.values() for r in recs]
+            k1_tvi, k1_chk = self._create_revit_tree_node(k1, k1_recs, is_bold=True)
+            self.node_children[root_chk].append(k1_chk)
+            self.node_children[k1_chk] = []
+            root_tvi.Items.Add(k1_tvi)
+
+            for k2 in sorted(tree_map[k1].keys(), key=lambda s: s.lower()):
+                d3 = tree_map[k1][k2]
+                k2_recs = [r for recs in d3.values() for r in recs]
+
+                # In Mode 1 (Category > Type > Current Phase), if a Type only exists in 1 Phase,
+                # keep it clean as a leaf; if it spans multiple Phases, add sub-nodes per Phase!
+                if group_mode == 1 and len(d3) == 1:
+                    k2_tvi, k2_chk = self._create_revit_tree_node(k2, k2_recs)
                     self.node_children[k1_chk].append(k2_chk)
-                    self.leaf_checkboxes.append((k2_chk, k2_eids)) 
-                    k1_item.Items.Add(k2_item)
-                    
-            self.root_item.IsExpanded = True
-            
+                    self.leaf_checkboxes.append((k2_chk, k2_recs))
+                    k1_tvi.Items.Add(k2_tvi)
+                else:
+                    k2_tvi, k2_chk = self._create_revit_tree_node(k2, k2_recs)
+                    self.node_children[k1_chk].append(k2_chk)
+                    self.node_children[k2_chk] = []
+                    k1_tvi.Items.Add(k2_tvi)
+
+                    for k3 in sorted(d3.keys(), key=lambda s: s.lower()):
+                        k3_recs = d3[k3]
+                        k3_tvi, k3_chk = self._create_revit_tree_node(k3, k3_recs)
+                        self.node_children[k2_chk].append(k3_chk)
+                        self.leaf_checkboxes.append((k3_chk, k3_recs))
+                        k2_tvi.Items.Add(k3_tvi)
+
+        root_tvi.IsExpanded = True
+        if len(k1_keys) <= 6:
+            for item in root_tvi.Items:
+                item.IsExpanded = True
+
+        self._refresh_inspector_table(filtered[:300], context_title=u"Previewing filtered scope")
+        self._update_status_bar()
+
+    # ------------------------------------------------------------------
+    # Inspector & Check Events
+    # ------------------------------------------------------------------
+    def _on_checkbox_clicked(self, sender, _args):
+        if self._suppress_check_events:
+            return
+        state = bool(sender.IsChecked)
+        self._suppress_check_events = True
+        try:
+            self._cascade_check(sender, state)
         finally:
-            Mouse.OverrideCursor = None 
+            self._suppress_check_events = False
+        self._sync_inspector_from_checked()
+        self._update_status_bar()
 
-    def _get_id_val(self, eid):
-        if hasattr(eid, "Value"): return eid.Value
-        if hasattr(eid, "IntegerValue"): return eid.IntegerValue
-        return eid 
+    def _cascade_check(self, parent_chk, state):
+        for child_chk in self.node_children.get(parent_chk, []):
+            child_chk.IsChecked = state
+            self._cascade_check(child_chk, state)
 
-    def get_final_elements(self):
-        """รวบรวม ElementId ที่ถูกติ๊กเลือกใน Tree View[cite: 1]"""
-        final_eids = {} 
-        for chk, eids in self.leaf_checkboxes:
-            if chk.IsChecked:
-                for eid in eids:
-                    val = self._get_id_val(eid)
-                    final_eids[val] = eid
-                
-        if not final_eids: return List[ElementId]()
-        
-        base_values = list(final_eids.keys()) 
-        for val in base_values:
-            eid = final_eids[val]
+    def _get_checked_records(self):
+        checked_map = {}
+        for chk, recs in self.leaf_checkboxes:
+            if bool(chk.IsChecked):
+                for r in recs:
+                    checked_map[r.key_uid] = r
+        return list(checked_map.values())
+
+    def _sync_inspector_from_checked(self):
+        checked = self._get_checked_records()
+        if checked:
+            self._refresh_inspector_table(checked, context_title=u"Checked elements")
+        elif self.ui_treeview.SelectedItem in self.node_records:
+            recs = self.node_records[self.ui_treeview.SelectedItem]
+            self._refresh_inspector_table(recs, context_title=u"Highlighted node")
+
+    def _on_tree_selection_changed(self, _s, _a):
+        sel_item = self.ui_treeview.SelectedItem
+        if sel_item in self.node_records:
+            recs = self.node_records[sel_item]
+            self._refresh_inspector_table(recs, context_title=u"Selected tree node")
+
+    def _refresh_inspector_table(self, rec_list, context_title=u"Elements"):
+        dt = DataTable("PhaseInspector")
+        for col_name in ("ID", "ElementName", "PhaseCreated", "PhaseDemolished", "ViewStatus", "Container", "IsLinked"):
+            dt.Columns.Add(col_name, System.String)
+
+        # Summarize breakdown by Phase Created
+        counts_by_ph = {}
+        demo_total = 0
+        for r in rec_list:
+            counts_by_ph[r.created_name] = counts_by_ph.get(r.created_name, 0) + 1
+            if r.demo_name and r.demo_name != u"None":
+                demo_total += 1
+
+        # Cap UI DataTable rows to 500 for instant 60fps scrolling on huge projects
+        display_slice = rec_list[:500]
+        for r in display_slice:
+            row = dt.NewRow()
+            row["ID"] = str(r.id_int)
+            row["ElementName"] = u"{} | {}".format(r.cat_name, r.type_name)
+            row["PhaseCreated"] = r.created_name
+            row["PhaseDemolished"] = r.demo_name
+            row["ViewStatus"] = r.view_status
+            row["Container"] = r.group_label
+            row["IsLinked"] = "1" if r.is_linked else "0"
+            dt.Rows.Add(row)
+
+        self.dg_inspector.ItemsSource = dt.DefaultView
+
+        if not rec_list:
+            self.lbl_inspector_summary.Text = u"No elements match the current filter."
+        else:
+            breakdown = u", ".join(
+                u"{}: {}".format(k, v) for k, v in sorted(counts_by_ph.items())
+            )
+            extra = u"  |  Demolished: {}".format(demo_total) if demo_total else u""
+            capped = u" (showing first 500)" if len(rec_list) > 500 else u""
+            self.lbl_inspector_summary.Text = u"{} ({}{}) — {}{}".format(
+                context_title, len(rec_list), capped, breakdown, extra
+            )
+
+    def _on_inspector_double_click(self, _s, _a):
+        row_view = self.dg_inspector.SelectedItem
+        if row_view is None:
+            return
+        try:
+            if to_text(row_view["IsLinked"]) == "1":
+                forms.alert("Linked model elements cannot be zoomed directly.", title="Linked Element")
+                return
+            eid = make_eid(int(row_view["ID"]))
             el = doc.GetElement(eid)
-            if not el: continue
-            
-            if hasattr(self, 'chk_exp_host') and self.chk_exp_host.IsChecked and hasattr(el, "Host") and el.Host:
-                h_id = el.Host.Id
-                final_eids[self._get_id_val(h_id)] = h_id
-                
-            if hasattr(self, 'chk_exp_level') and self.chk_exp_level.IsChecked and el.LevelId != ElementId.InvalidElementId:
-                if el.Category:
-                    lv_elements = FilteredElementCollector(doc).WhereElementIsNotElementType().OfCategoryId(el.Category.Id).ToElements()
-                    for l_el in lv_elements:
-                        if l_el.LevelId == el.LevelId:
-                            final_eids[self._get_id_val(l_el.Id)] = l_el.Id
+            if el is None:
+                return
+            sel_list = List[DB.ElementId]()
+            sel_list.Add(eid)
+            uidoc.Selection.SetElementIds(sel_list)
+            uidoc.ShowElements(eid)
+        except Exception:
+            pass
 
-        out_list = List[ElementId]()
-        for eid in final_eids.values(): out_list.Add(eid)
-        return out_list
+    def _update_status_bar(self):
+        checked = self._get_checked_records()
+        host_cnt = sum(1 for r in checked if not r.is_linked)
+        link_cnt = sum(1 for r in checked if r.is_linked)
+        grp_cnt = sum(1 for r in checked if u"Group" in r.group_label)
+        self.lbl_status.Text = (
+            u"Scanned: {}   |   Checked: {} (Editable Host: {}, In Groups: {}, Linked: {})".format(
+                len(self.all_scanned_records), len(checked), host_cnt, grp_cnt, link_cnt
+            )
+        )
 
-    # ==========================================
-    # 🌟 ฟังก์ชันหลัก: เปลี่ยน Phasing ตามรายการที่กรองไว้ (New Feature)
-    # ==========================================
-    def run_change_phasing(self, sender, args):
-        checked_ids = self.get_final_elements()
-        if not checked_ids or checked_ids.Count == 0:
-            forms.alert("Please check at least one item in the Tree View to apply Phasing.", title="No Elements Selected")
+    # ------------------------------------------------------------------
+    # Search, Expand, Check & Memory Helpers
+    # ------------------------------------------------------------------
+    def _on_search_changed(self, _s, _a):
+        self._search_timer.Stop()
+        self._search_timer.Start()
+
+    def _on_search_tick(self, _s, _a):
+        self._search_timer.Stop()
+        self.rebuild_tree()
+
+    def _on_search_keydown(self, _s, args):
+        if args.Key == Key.Enter:
+            self._search_timer.Stop()
+            self.rebuild_tree()
+        elif args.Key == Key.Escape:
+            self._on_clear_search(None, None)
+
+    def _on_clear_search(self, _s, _a):
+        self.txt_search.Text = u""
+        self.rebuild_tree()
+
+    def _on_full_rescan(self, _s, _a):
+        self._populate_header_and_dropdowns()
+        self.scan_model_elements()
+        self.rebuild_tree()
+
+    def _set_expanded_recursive(self, items, state):
+        for item in items:
+            item.IsExpanded = state
+            self._set_expanded_recursive(item.Items, state)
+
+    def _set_expanded_all(self, state):
+        self._set_expanded_recursive(self.ui_treeview.Items, state)
+        if not state and hasattr(self, "root_item") and self.root_item:
+            self.root_item.IsExpanded = True
+
+    def _check_all(self, state):
+        if hasattr(self, "root_chk") and self.root_chk:
+            self._suppress_check_events = True
+            try:
+                self.root_chk.IsChecked = state
+                self._cascade_check(self.root_chk, state)
+            finally:
+                self._suppress_check_events = False
+            self._sync_inspector_from_checked()
+            self._update_status_bar()
+
+    def _on_invert_checks(self, _s, _a):
+        self._suppress_check_events = True
+        try:
+            for chk, _ in self.leaf_checkboxes:
+                chk.IsChecked = not bool(chk.IsChecked)
+        finally:
+            self._suppress_check_events = False
+        self._sync_inspector_from_checked()
+        self._update_status_bar()
+
+    def _collect_target_host_eids(self):
+        """Return List[ElementId] of checked host elements, applying Host/Level expansion."""
+        checked = self._get_checked_records()
+        eid_map = {}
+        for r in checked:
+            if not r.is_linked:
+                eid_map[r.id_int] = r.eid
+
+        if not eid_map:
+            return List[DB.ElementId]()
+
+        exp_host = bool(self.chk_exp_host.IsChecked)
+        exp_lvl = bool(self.chk_exp_level.IsChecked)
+
+        if exp_host or exp_lvl:
+            for iv in list(eid_map.keys()):
+                el = doc.GetElement(eid_map[iv])
+                if el is None:
+                    continue
+                if exp_host and hasattr(el, "Host") and el.Host is not None:
+                    eid_map[eid_int(el.Host.Id)] = el.Host.Id
+                if exp_lvl and el.Category and el.LevelId != DB.ElementId.InvalidElementId:
+                    same_cat = (
+                        DB.FilteredElementCollector(doc)
+                        .WhereElementIsNotElementType()
+                        .OfCategoryId(el.Category.Id)
+                        .ToElements()
+                    )
+                    for sc in same_cat:
+                        if sc.LevelId == el.LevelId:
+                            eid_map[eid_int(sc.Id)] = sc.Id
+
+        out = List[DB.ElementId]()
+        for eid in eid_map.values():
+            out.Add(eid)
+        return out
+
+    def _on_save_memory(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Please check at least one host element to save.", title="Save Selection")
+            return
+        saved_ints = [eid_int(x) for x in eids]
+        my_config.set_option("saved_selection_ids", saved_ints)
+        script.save_config()
+        forms.alert("Saved {} element(s) to selection memory.".format(len(saved_ints)), title="Selection Saved")
+
+    def _on_restore_memory(self, _s, _a):
+        saved_ints = list(my_config.get_option("saved_selection_ids", []) or [])
+        if not saved_ints and os.path.isfile(LEGACY_CONFIG_FILE):
+            try:
+                with open(LEGACY_CONFIG_FILE, "r") as lf:
+                    saved_ints = json.load(lf).get("saved_selection", [])
+            except Exception:
+                saved_ints = []
+
+        if not saved_ints:
+            forms.alert("No saved selection found in memory.", title="Load Selection")
             return
 
-        # เจาะ Group อัตโนมัติ (ข้าม Link Files เพราะแก้ไม่ได้)
-        unpacked_ids = get_unpacked_element_ids([eid for eid in checked_ids if not doc.GetElement(eid).Document.IsLinked])
+        restore_list = List[DB.ElementId]()
+        for val in saved_ints:
+            eid = make_eid(val)
+            if doc.GetElement(eid) is not None:
+                restore_list.Add(eid)
 
-        if not unpacked_ids:
-            forms.alert("No editable elements found (Linked model elements cannot be modified).", title="Invalid Selection")
+        if restore_list.Count == 0:
+            forms.alert("Saved elements no longer exist in this model.", title="Load Selection")
             return
 
-        # ดึงค่า Phase จาก UI ComboBox
-        created_name = self.cmb_phase_created.SelectedItem
-        demo_name = self.cmb_phase_demolished.SelectedItem
+        uidoc.Selection.SetElementIds(restore_list)
+        self.initial_selection_ids = list(restore_list)
+        self.rad_current_sel.IsChecked = True
+        self._on_full_rescan(None, None)
 
-        if not created_name or not demo_name: 
+    # ------------------------------------------------------------------
+    # Batch Phasing Update (Safe SubTransaction + Timeline Validation)
+    # ------------------------------------------------------------------
+    def _on_apply_phasing(self, _s, _a):
+        host_eids = self._collect_target_host_eids()
+        if host_eids.Count == 0:
+            forms.alert(
+                "Please check one or more editable host model elements in the TreeView.",
+                title="Phasing Assignment",
+            )
             return
 
-        phase_created_id = self.phase_dict[created_name].Id
-        phase_demo_id = ElementId.InvalidElementId if demo_name == '<None>' else self.phase_dict[demo_name].Id
+        sel_created = to_text(self.cmb_phase_created.SelectedItem)
+        sel_demo = to_text(self.cmb_phase_demolished.SelectedItem)
 
-        count = 0
-        error_count = 0
-        
-        with revit.Transaction('Batch Update Phasing (via S-Filter)'):
-            for eid in unpacked_ids:
+        if sel_created == KEEP_CURRENT_TOKEN and sel_demo == KEEP_CURRENT_TOKEN:
+            forms.alert(
+                "Both Phase Created and Phase Demolished are set to <Keep Current>.\n"
+                "Choose at least one target phase to update.",
+                title="Phasing Assignment",
+            )
+            return
+
+        # Chronological timeline validation when both Created & Demolished are explicitly selected
+        if (
+            sel_created != KEEP_CURRENT_TOKEN
+            and sel_demo not in (KEEP_CURRENT_TOKEN, NONE_PHASE_TOKEN)
+            and sel_created in self.phase_index_by_name
+            and sel_demo in self.phase_index_by_name
+        ):
+            if self.phase_index_by_name[sel_demo] < self.phase_index_by_name[sel_created]:
+                forms.alert(
+                    "Invalid Phase Timeline:\n"
+                    "'Phase Demolished' ({}) cannot occur before 'Phase Created' ({}).".format(
+                        sel_demo, sel_created
+                    ),
+                    title="Timeline Validation",
+                )
+                return
+
+        if bool(self.chk_unpack_groups.IsChecked):
+            target_elements = unpack_elements_recursive(doc, host_eids)
+        else:
+            target_elements = []
+            for eid in host_eids:
                 el = doc.GetElement(eid)
+                if el is not None and not isinstance(el, DB.Group):
+                    gid = getattr(el, "GroupId", DB.ElementId.InvalidElementId)
+                    if not gid or gid == DB.ElementId.InvalidElementId:
+                        target_elements.append(el)
+
+        if not target_elements:
+            forms.alert("No eligible elements found to update.", title="Phasing Assignment")
+            return
+
+        new_created_id = self.phase_by_name[sel_created].Id if sel_created in self.phase_by_name else None
+        if sel_demo == NONE_PHASE_TOKEN:
+            new_demo_id = DB.ElementId.InvalidElementId
+        elif sel_demo in self.phase_by_name:
+            new_demo_id = self.phase_by_name[sel_demo].Id
+        else:
+            new_demo_id = None
+
+        updated_cnt = 0
+        skipped_locked = 0
+        skipped_constraints = 0
+        is_workshared = doc.IsWorkshared
+
+        t = DB.Transaction(doc, "P13 Batch Update Phasing")
+        t.Start()
+        try:
+            f_opt = t.GetFailureHandlingOptions()
+            guard = SafePhasingFailuresPreprocessor()
+            f_opt.SetFailuresPreprocessor(guard)
+            t.SetFailureHandlingOptions(f_opt)
+        except Exception:
+            pass
+
+        try:
+            for el in target_elements:
+                if is_workshared:
+                    try:
+                        cst = DB.WorksharingUtils.GetCheckoutStatus(doc, el.Id)
+                        if cst == DB.CheckoutStatus.OwnedByOtherUser:
+                            skipped_locked += 1
+                            continue
+                    except Exception:
+                        pass
+
+                p_cr = el.get_Parameter(DB.BuiltInParameter.PHASE_CREATED)
+                p_dm = el.get_Parameter(DB.BuiltInParameter.PHASE_DEMOLISHED)
+                if p_cr is None and p_dm is None:
+                    continue
+
+                sub = DB.SubTransaction(doc)
+                sub.Start()
                 try:
-                    param_created = el.get_Parameter(BuiltInParameter.PHASE_CREATED)
-                    if param_created and not param_created.IsReadOnly:
-                        param_created.Set(phase_created_id)
-                    
-                    param_demo = el.get_Parameter(BuiltInParameter.PHASE_DEMOLISHED)
-                    if param_demo and not param_demo.IsReadOnly:
-                        param_demo.Set(phase_demo_id)
-                        
-                    count += 1
+                    changed_any = False
+
+                    # Validate per-element timeline before setting
+                    cur_cr_id = p_cr.AsElementId() if p_cr else DB.ElementId.InvalidElementId
+                    cur_dm_id = p_dm.AsElementId() if p_dm else DB.ElementId.InvalidElementId
+
+                    final_cr_id = new_created_id if new_created_id is not None else cur_cr_id
+                    final_dm_id = new_demo_id if new_demo_id is not None else cur_dm_id
+
+                    # Order operations so Revit never sees Created > Demolished mid-step:
+                    # If clearing Demolished or moving Demolished later, set Demolished FIRST when needed!
+                    if new_demo_id == DB.ElementId.InvalidElementId and p_dm and not p_dm.IsReadOnly:
+                        p_dm.Set(DB.ElementId.InvalidElementId)
+                        changed_any = True
+
+                    if new_created_id is not None and p_cr and not p_cr.IsReadOnly:
+                        # Temporarily clear demolished if current demolished is earlier than new created
+                        if (
+                            final_dm_id != DB.ElementId.InvalidElementId
+                            and p_dm
+                            and not p_dm.IsReadOnly
+                        ):
+                            p_dm.Set(DB.ElementId.InvalidElementId)
+                        p_cr.Set(new_created_id)
+                        changed_any = True
+
+                    if (
+                        final_dm_id != DB.ElementId.InvalidElementId
+                        and p_dm
+                        and not p_dm.IsReadOnly
+                        and (new_demo_id is not None or new_created_id is not None)
+                    ):
+                        p_dm.Set(final_dm_id)
+                        changed_any = True
+
+                    if changed_any:
+                        sub.Commit()
+                        updated_cnt += 1
+                    else:
+                        sub.RollBack()
+                        skipped_constraints += 1
                 except Exception:
-                    error_count += 1
+                    if sub.HasStarted():
+                        sub.RollBack()
+                    skipped_constraints += 1
 
-        self.Close()
-        
-        # สรุปผล
-        msg = '✅ Successfully updated phasing for {} element(s) (including unpacked group items).'.format(count)
-        if error_count > 0:
-            msg += '\n\n⚠️ Skipped {} element(s) due to constraints (e.g. nested type locks or timeline conflicts).'.format(error_count)
-            
-        forms.alert(msg, title='Phasing Update Complete')
+            t.Commit()
+        except Exception as ex:
+            if t.HasStarted():
+                t.RollBack()
+            forms.alert("Phasing transaction rolled back safely:\n{}".format(ex), title="Phasing Error")
+            return
 
-    # --- ฟังก์ชันช่วยเหลืออื่นๆ ของ S-Filter[cite: 1] ---
-    def run_save_memory(self, sender, args):
-        ids = self.get_final_elements()
-        if not ids or ids.Count == 0: return
-        config["saved_selection"] = [self._get_id_val(eid) for eid in ids]
-        save_config(config)
-        forms.alert("Memory Saved: {} elements".format(ids.Count))
+        # Live refresh so user immediately sees updated Current Phase in TreeView & Inspector!
+        self.scan_model_elements()
+        self.rebuild_tree()
 
-    def run_restore_memory(self, sender, args):
-        saved_ids = config.get("saved_selection", [])
-        restore_list = List[ElementId]()
-        for val in saved_ids:
-            try:
-                eid = ElementId(val)
-                if doc.GetElement(eid): restore_list.Add(eid)
-            except: pass
-        if restore_list.Count > 0:
-            uidoc.Selection.SetElementIds(restore_list)
-            self.Close()
+        summary = "Updated phasing for {} element(s).".format(updated_cnt)
+        if skipped_locked:
+            summary += "\nSkipped {} element(s) checked out by another user.".format(skipped_locked)
+        if skipped_constraints:
+            summary += "\nSkipped {} read-only / constrained sub-element(s).".format(skipped_constraints)
+        forms.alert(summary, title="Phasing Update Complete")
 
-    def run_select(self, sender, args):
-        ids = self.get_final_elements()
-        if ids and ids.Count > 0: 
-            try: uidoc.Selection.SetElementIds(ids)
-            except: pass
-        self.Close()
+    # ------------------------------------------------------------------
+    # Bottom View & Selection Actions
+    # ------------------------------------------------------------------
+    def _on_select_in_model(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Check one or more host elements first.", title="Select")
+            return
+        uidoc.Selection.SetElementIds(eids)
+        self.win.Close()
 
-    def run_isolate(self, sender, args):
-        ids = self.get_final_elements()
-        if ids and ids.Count > 0:
-            try:
-                uidoc.Selection.SetElementIds(ids)
-                t = Transaction(doc, "S-Filter Isolate")
-                t.Start()
-                doc.ActiveView.IsolateElementsTemporary(ids)
-                t.Commit()
-            except: pass 
-        self.Close()
+    def _on_isolate(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Check one or more host elements first.", title="Isolate")
+            return
+        with revit.Transaction("P13 Isolate Filtered Elements"):
+            doc.ActiveView.IsolateElementsTemporary(eids)
+        uidoc.Selection.SetElementIds(eids)
+        self.win.Close()
 
-    def run_hide(self, sender, args):
-        ids = self.get_final_elements()
-        if ids and ids.Count > 0:
-            try:
-                t = Transaction(doc, "S-Filter Hide")
-                t.Start()
-                doc.ActiveView.HideElementsTemporary(ids)
-                t.Commit()
-            except: pass
-        self.Close()
-        
-    def run_highlight(self, sender, args):
-        ids = self.get_final_elements()
-        if ids and ids.Count > 0:
-            try:
-                color = Color(255, 235, 59) 
-                ogs = OverrideGraphicSettings()
-                ogs.SetProjectionLineColor(color)
-                ogs.SetProjectionLineWeight(8) 
-                ogs.SetCutLineColor(color)
-                ogs.SetSurfaceTransparency(30)
-                
-                t = Transaction(doc, "S-Filter Highlight")
-                t.Start()
-                for eid in ids:
+    def _on_hide(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Check one or more host elements first.", title="Hide")
+            return
+        with revit.Transaction("P13 Hide Filtered Elements"):
+            doc.ActiveView.HideElementsTemporary(eids)
+        self.win.Close()
+
+    def _on_highlight(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Check one or more host elements first.", title="Highlight")
+            return
+        hl_color = DB.Color(255, 210, 0)
+        ogs = DB.OverrideGraphicSettings()
+        ogs.SetProjectionLineColor(hl_color)
+        ogs.SetProjectionLineWeight(7)
+        ogs.SetCutLineColor(hl_color)
+        ogs.SetSurfaceTransparency(25)
+        with revit.Transaction("P13 Highlight Filtered Elements"):
+            for eid in eids:
+                try:
                     doc.ActiveView.SetElementOverrides(eid, ogs)
-                t.Commit()
-            except: pass
-        self.Close()
+                except Exception:
+                    pass
+        self.lbl_status.Text = u"Applied yellow graphic highlight to {} element(s).".format(eids.Count)
 
-    def run_parameter_filter(self, sender, args):
-        forms.alert("Advanced Filter requires full context and operates via Select actions.", title="Info")
-        # (ย่อโค้ด Parameter Filter เดิมไว้เพื่อให้รันส่วน Phase ได้ลื่นไหลที่สุด แต่ปุ่มยังใช้งานได้)
+    def _on_reset_highlight(self, _s, _a):
+        eids = self._collect_target_host_eids()
+        if eids.Count == 0:
+            forms.alert("Check the elements whose color overrides you want to reset.", title="Reset Color")
+            return
+        clean_ogs = DB.OverrideGraphicSettings()
+        with revit.Transaction("P13 Reset Element Color Overrides"):
+            for eid in eids:
+                try:
+                    doc.ActiveView.SetElementOverrides(eid, clean_ogs)
+                except Exception:
+                    pass
+        self.lbl_status.Text = u"Reset graphic overrides on {} element(s).".format(eids.Count)
 
-if __name__ == '__main__':
-    xaml_path = script.get_bundle_file('ui.xaml')
-    window = SuperFilterWindow(xaml_path)
-    window.ShowDialog()
+
+def main():
+    xaml_path = script.get_bundle_file("ui.xaml")
+    if not xaml_path or not os.path.isfile(xaml_path):
+        xaml_path = script.get_bundle_file("UI.xaml")
+    if not xaml_path or not os.path.isfile(xaml_path):
+        forms.alert("Could not find 'ui.xaml' in the command bundle folder.", title="Change Phasing")
+        return
+
+    ctrl = PhasingFilterController(xaml_path)
+    ctrl.win.ShowDialog()
+
+
+if __name__ == "__main__":
+    main()

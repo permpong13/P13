@@ -1,23 +1,18 @@
 title: "Change\nPhasing"
 
 tooltip: |
-  เครื่องมือจัดการ Phase และตัวกรอง (Advanced Phasing)
-  สามารถของการกรองชิ้นงานแบบ Tree View เข้ากับการจัดการ Phase แบบกลุ่ม
+  [EN] Native Revit-style Element Filter & Batch Phasing Manager (Revit 2024–2026+ Ready)
+  • Current Phase Visibility: Displays active view phase, inline TreeView phase badges, and a per-element Current Phase Inspector (Created, Demolished, and Active View Phase Status).
+  • Flexible Grouping & Filtering: Group elements by Current Phase, Category > Type, Level, or Workset with chronological phase filtering.
+  • Safe Batch Phasing: Supports <Keep Current> and <None>, validates phase timeline order, and updates nested group members without forcing Ungroup errors.
+  • View & Selection Tools: Save/Restore selection memory, Select, Isolate, Highlight, Reset Overrides, and Hide elements.
 
-  [ENG]
-  - Single-Window UI: Advanced Tree View filtering by Category, Level, or Workset with real-time search.
-  - Batch Phasing Control: Update Phase Created and Demolished for multiple checked elements instantly from the UI.
-  - Deep Group Unpacking: Automatically modifies elements inside nested groups without ungrouping them.
-  - Memory & Visibility: Save/Restore selections, Isolate, Highlight (Yellow), and Hide elements on the fly.
-  - Transactional Safety: Applies all phasing changes safely with error reporting and undo support.
-
-  [TH]
-  - หน้าต่าง UI: กรองชิ้นงานแบบ Tree View (ตาม Category, Level, Workset) พร้อมระบบค้นหาแบบ Real-time
-  - จัดการ Phase แบบกลุ่ม: เลือกชิ้นงานในหน้าต่าง แล้วกดอัปเดต Phase Created / Demolished ได้ทันที
-  - เจาะทะลุ Group อัตโนมัติ: เข้าถึงและเปลี่ยน Phase ชิ้นงานที่ซ่อนอยู่ใน Group (และ Group ซ้อนทับ) โดยที่ Group ไม่แตก
-  - ระบบความจำ & การจัดการ View: ระบบจดจำการเลือก (Save/Restore Memory) พร้อมปุ่ม Select, Isolate, สาดสี Highlight และ Hide
-  - มีรายงานผล: ทำงานแบบรวม Transaction (กด Undo ย้อนกลับได้ในคลิกเดียว) พร้อมหน้าต่างสรุปผลการทำงาน
+  [TH] เครื่องมือตรวจสอบและจัดการ Phase แบบกลุ่มสไตล์มาตรฐาน Revit (รองรับ Revit 2024–2026+)
+  • แสดงสถานะ Phase ปัจจุบันครบวงจร: แสดงทั้งบนหัวตาราง ป้ายกำกับท้ายรายการใน TreeView และตาราง Current Phase Inspector รายชิ้น (Phase Created, Phase Demolished และสถานะในมุมมองปัจจุบัน)
+  • จัดกลุ่มและกรองอิสระ: เลือกจัดกลุ่มตาม Phase ปัจจุบัน, หมวดหมู่ (Category), ชั้น (Level) หรือ Workset พร้อมเรียงลำดับ Phase ตามไทม์ไลน์จริงของโปรเจกต์
+  • เปลี่ยน Phase ปลอดภัยไม่ทำให้ Group แตก: รองรับตัวเลือก <Keep Current> แก้เฉพาะช่องที่ต้องการ พร้อมระบบป้องกันหน้าต่างบังคับ Ungroup
+  • เครื่องมือจัดการมุมมองครบชุด: บันทึกความจำการเลือก (Memory), Select, Isolate, สาดสี Highlight (พร้อมปุ่มล้างสี), ซ่อนชิ้นงาน และดับเบิลคลิกซูมหาชิ้นงานทันที
 
 author: "เพิ่มพงษ์ ทวีกุล (P13)"
 
-description: "Advanced element filter with integrated batch phasing control, nested group unpacking, and memory selection / เครื่องมือกรองชิ้นงานขั้นสูงพร้อมระบบเปลี่ยน Phase แบบกลุ่มและเจาะ Group"
+description: "Native Revit-style element filter with current phase inspector, safe group phasing control, and selection tools. / เครื่องมือตรวจสอบและเปลี่ยน Phase แบบกลุ่มสไตล์มาตรฐาน Revit"
