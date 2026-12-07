@@ -2,9 +2,9 @@
 <Profiles>
   <List>
     <Profile>
-      <Name>OHM COCO</Name>
+      <Name>COCO</Name>
       <IsCurrent>true</IsCurrent>
-      <FilePath>D:\WRT\COCONUT\SHOPDRAWING\OHM COCO.xml</FilePath>
+      <FilePath>D:\WRT\COCONUT\SHOPDRAWING\COCO.xml</FilePath>
       <Version>1</Version>
       <TemplateInfo>
         <DWF>

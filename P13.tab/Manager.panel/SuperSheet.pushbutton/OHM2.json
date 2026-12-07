@@ -1,5 +1,5 @@
 {
-    "OHM COCO 2": {
+    "COCO 2": {
         "color": 0, 
         "hide_ref_worksets": false, 
         "replace_halftone": false, 
@@ -21,7 +21,7 @@
         "prefix": "", 
         "region_edges_mask": false
     }, 
-    "OHM COCO": {
+    "COCO": {
         "region_edges_mask": false, 
         "hide_ref_worksets": false, 
         "replace_halftone": false, 
